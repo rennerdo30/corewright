@@ -2,7 +2,22 @@ import type { UsageInfo, ApiCall, MemoryModule, RuleHit, AppSettings, Background
 
 declare global {
   interface Window {
-    __COREWRIGHT__?: { token?: string; accent?: string[]; host?: string; scheme?: string }
+    __COREWRIGHT__?: {
+      token?: string
+      accent?: string[]
+      host?: string
+      scheme?: string
+      perf?: boolean
+      window?: { maximized?: boolean; active?: boolean }
+      initial?: {
+        at?: number
+        status?: Status
+        system?: SystemInfo
+        topology?: Topology
+        devices?: DevicesInfo
+        descriptions?: Record<string, string>
+      }
+    }
     chrome?: {
       webview?: {
         postMessage: (message: unknown) => void
@@ -42,9 +57,54 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T
 }
 
+const HISTORY_CAP = 300
+let lastSystem: SystemInfo | undefined = window.__COREWRIGHT__?.initial?.system
+
+function appendCapped<T>(prev: T[] | undefined, next: T[] | undefined): T[] {
+  if (!prev?.length) return next ?? []
+  if (!next?.length) return prev
+  const merged = prev.concat(next)
+  return merged.length > HISTORY_CAP ? merged.slice(merged.length - HISTORY_CAP) : merged
+}
+
+async function fetchSystem(): Promise<SystemInfo> {
+  const since = lastSystem?.historyTime.length ? lastSystem.historyTime[lastSystem.historyTime.length - 1] : undefined
+  const data = await request<SystemInfo>('GET', since ? `/system?since=${since}` : '/system')
+  if (since && lastSystem && data.historyTime.length < HISTORY_CAP) {
+    const curLast = lastSystem.historyTime.length ? lastSystem.historyTime[lastSystem.historyTime.length - 1] : undefined
+    if (data.historyTime.length === 0) {
+      // No new points since `since`: keep our existing rolling window.
+      data.historyTime = lastSystem.historyTime
+      data.historyCpu = lastSystem.historyCpu
+      data.historyMemory = lastSystem.historyMemory
+      data.historyIo = lastSystem.historyIo
+      data.historyGpu = lastSystem.historyGpu
+      data.historyNetReceive = lastSystem.historyNetReceive
+      data.historyNetSend = lastSystem.historyNetSend
+      if (lastSystem.historyResponsiveness) data.historyResponsiveness = lastSystem.historyResponsiveness
+    } else if (curLast !== undefined && data.historyTime[0] > since) {
+      // Delta response: deduplicate against current tail in case another poll finished concurrently.
+      let skip = 0
+      while (skip < data.historyTime.length && data.historyTime[skip] <= curLast) skip++
+      const slice = <T,>(arr: T[] | undefined) => (arr && skip > 0 ? arr.slice(skip) : arr)
+      data.historyTime = appendCapped(lastSystem.historyTime, slice(data.historyTime))
+      data.historyCpu = appendCapped(lastSystem.historyCpu, slice(data.historyCpu))
+      data.historyMemory = appendCapped(lastSystem.historyMemory, slice(data.historyMemory))
+      data.historyIo = appendCapped(lastSystem.historyIo, slice(data.historyIo))
+      data.historyGpu = appendCapped(lastSystem.historyGpu, slice(data.historyGpu))
+      data.historyNetReceive = appendCapped(lastSystem.historyNetReceive, slice(data.historyNetReceive))
+      data.historyNetSend = appendCapped(lastSystem.historyNetSend, slice(data.historyNetSend))
+      if (lastSystem.historyResponsiveness || data.historyResponsiveness)
+        data.historyResponsiveness = appendCapped(lastSystem.historyResponsiveness, slice(data.historyResponsiveness))
+    }
+  }
+  lastSystem = data
+  return data
+}
+
 export const api = {
   status: () => request<Status>('GET', '/status'),
-  system: () => request<SystemInfo>('GET', '/system'),
+  system: fetchSystem,
   devices: (history = '', includeHidden = false) => request<DevicesInfo>('GET', `/devices?history=${encodeURIComponent(history)}&includeHidden=${includeHidden}`),
   processes: (include?: string) => request<ProcessRow[]>('GET', `/processes${include ? `?include=${include}` : ''}`),
   topology: () => request<Topology>('GET', '/topology'),

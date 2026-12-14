@@ -440,7 +440,7 @@ Function OptionsPage
   ${EndIf}
   ${NSD_CreateLabel} 12u 71u -12u 20u "Shows the Corewright icon in the notification area when you sign in. You can change this later in Settings."
   Pop $0
-  ${NSD_CreateLabel} 0 98u 100% 24u "Installs to $INSTDIR. The window needs the .NET 10 Desktop Runtime (x64) and the Microsoft Edge WebView2 Runtime."
+  ${NSD_CreateLabel} 0 98u 100% 24u "Installs to $INSTDIR. The window needs the Microsoft Edge WebView2 Runtime (built into Windows 11)."
   Pop $0
   nsDialogs::Show
 FunctionEnd

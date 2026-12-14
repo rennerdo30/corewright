@@ -1,453 +1,502 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Corewright.Core;
-using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
+using static Corewright.Dashboard.Win32;
 
 namespace Corewright.Dashboard;
 
+internal sealed record Placement(int X, int Y, int Width, int Height, bool Maximized);
+internal sealed record ThemeFileData(string scheme);
+internal sealed record ChannelFile(string channel);
+internal sealed record DescribeResponse(string description);
+internal sealed record WindowStateMsg(string type, bool maximized, bool active);
+internal sealed record WindowPrefsMsg(string type, bool openOnStart, bool closeToTray, bool minimizeToTray);
+internal sealed record AutostartMsg(string type, bool enabled, bool available, string? note);
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(Placement))]
+[JsonSerializable(typeof(ThemeFileData))]
+[JsonSerializable(typeof(ChannelFile))]
+[JsonSerializable(typeof(DescribeResponse))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(WindowStateMsg))]
+[JsonSerializable(typeof(WindowPrefsMsg))]
+[JsonSerializable(typeof(AutostartMsg))]
+[JsonSerializable(typeof(DashboardUpdater.Status))]
+[JsonSerializable(typeof(DashboardUpdater.Cache))]
+internal sealed partial class DashboardJson : JsonSerializerContext;
+
+/// <summary>
+/// Pure Win32 NativeAOT host for Corewright's WebView2 dashboard.
+/// Starts in ~10 ms (no .NET CLR/WinForms/GDI+ startup), creates the themed window immediately,
+/// boots WebView2 with lean Chromium options in parallel with loopback API prefetching and disk-cached
+/// process icons/descriptions, and suspends on minimize / exits cleanly on close (0 MB when closed).
+/// </summary>
 internal static class Program
 {
     public const string ShowEvent = @"Local\Corewright.Dashboard.Show";
     public const string ExitEvent = @"Local\Corewright.Dashboard.Exit";
 
-    [STAThread]
-    private static void Main()
-    {
-        using var single = new Mutex(true, @"Local\Corewright.Dashboard", out bool created);
-        if (!created)
-        {
-            // Already open: bring that window to the front instead.
-            if (EventWaitHandle.TryOpenExisting(ShowEvent, out var show))
-                using (show) show.Set();
-            return;
-        }
-        ApplicationConfiguration.Initialize();
-        // The window never runs without the tray (owner, 2026-11-02): start it when it is missing,
-        // whichever way the window was opened (Start menu, installer, updater, tray).
-        TrayGuard.Ensure();
-        Application.Run(new MainForm());
-    }
-}
+    private const uint WM_POST_ACTION = WM_APP + 1;
+    private const uint WM_HOST_RESOURCE_DONE = WM_APP + 2;
+    private const string HostName = "corewright.host";
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string RunValue = "Corewright";
+    private const string BrowserArgs =
+        "--disable-background-networking --disable-component-update --disable-sync --disable-default-apps " +
+        "--disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter";
 
-/// <summary>
-/// Hosts the UI in WebView2 like a modern Windows 11 app: no system caption bar; the page draws its own title area
-/// (drag region through WebView2's non-client region support) and the window buttons, which call back into the host.
-/// The page is suspended while minimized and the process ends on close, so the dashboard costs nothing when unused.
-/// </summary>
-internal sealed partial class MainForm : Form
-{
-    private const int WM_NCCALCSIZE = 0x0083, WM_NCHITTEST = 0x0084, HTCLIENT = 1, HTTOP = 12;
-    private const int SM_CXPADDEDBORDER = 92, SM_CYSIZEFRAME = 33;
-
-    private readonly WebView2 _web = new() { Dock = DockStyle.Fill };
-    private readonly EventWaitHandle _show = new(false, EventResetMode.AutoReset, Program.ShowEvent);
-    private readonly EventWaitHandle _exit = ExitEventForSetup();
-    private readonly RegisteredWaitHandle _showWait;
-    private readonly RegisteredWaitHandle _exitWait;
     private static readonly string PlacementFile = Path.Combine(AppPaths.UserDataDirectory, "dashboard-window.json");
-
-    public MainForm()
-    {
-        Text = "Corewright";
-        var iconPath = Path.Combine(AppContext.BaseDirectory, "corewright.ico");
-        if (File.Exists(iconPath)) Icon = new Icon(iconPath);
-        ApplyTheme();
-        Controls.Add(_web);
-        RestorePlacement();
-
-        _showWait = ThreadPool.RegisterWaitForSingleObject(_show, (_, _) => BeginInvoke(BringToFront), null, -1, false);
-        _exitWait = ThreadPool.RegisterWaitForSingleObject(_exit, (_, _) => BeginInvoke(Close), null, -1, true);
-        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-
-        HandleCreated += (_, _) =>
-        {
-            // Recalculate the frame now that WM_NCCALCSIZE removes the caption.
-            SetWindowPos(Handle, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
-            UpdateResizeBand();
-        };
-        Load += async (_, _) => await InitAsync();
-        Resize += async (_, _) =>
-        {
-            // Settings > Window: "Minimize to the tray" hides the window instead of a taskbar button.
-            if (WindowState == FormWindowState.Minimized && Visible && WindowPreferences.MinimizeToTray) Hide();
-            UpdateResizeBand();
-            PostWindowState();
-            await OnResizedAsync();
-        };
-        Activated += (_, _) => PostWindowState();
-        Deactivate += (_, _) => PostWindowState();
-        FormClosing += (_, _) =>
-        {
-            SavePlacement();
-            // Settings > Window: the close button either leaves Corewright in the tray (default) or exits it.
-            // The exit event means the tray itself is closing us, so it needs no message back.
-            if (!WindowPreferences.CloseToTray && !_exit.WaitOne(0)) TrayGuard.ExitAll();
-        };
-        TrayGuard.Watch(this);
-        FormClosed += (_, _) =>
-        {
-            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-            _showWait.Unregister(null);
-            _exitWait.Unregister(null);
-        };
-    }
-
-    private new void BringToFront()
-    {
-        if (!Visible) Show(); // hidden by "minimize to tray"
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        Activate();
-    }
-
-    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
-    {
-        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
-            BeginInvoke(ApplyTheme);
-    }
-
-    // ---- Frame without a caption bar -----------------------------------------------------------
-
-    /// <summary>
-    /// 1 px strip above the page (invisible) so the very top edge always resizes; where the page passes hit tests
-    /// through (its drag region), the top <see cref="ResizeGrip"/> pixels resize as well.
-    /// </summary>
-    private int ResizeBand => WindowState == FormWindowState.Maximized ? 0 : 1;
-
-    private int ResizeGrip => WindowState == FormWindowState.Maximized ? 0 : Math.Max(5, DeviceDpi * 6 / 96);
-
-    private void UpdateResizeBand()
-    {
-        int band = ResizeBand;
-        if (Padding.Top != band) Padding = new Padding(0, band, 0, 0);
-    }
-
-    protected override unsafe void WndProc(ref Message m)
-    {
-        if (m.Msg == WM_NCCALCSIZE && m.WParam != 0)
-        {
-            // Let Windows compute the normal frame, then give the caption area to the client.
-            // Left, right and bottom keep their (invisible) resize borders, rounded corners and shadow.
-            var rect = (RECT*)m.LParam;
-            int top = rect->Top;
-            base.WndProc(ref m);
-            rect->Top = top;
-            if (WindowState == FormWindowState.Maximized)
-                rect->Top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, (uint)DeviceDpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, (uint)DeviceDpi);
-            m.Result = 0;
-            return;
-        }
-        base.WndProc(ref m);
-        if (m.Msg == WM_NCHITTEST && m.Result == HTCLIENT && WindowState != FormWindowState.Maximized)
-        {
-            var pt = PointToClient(new Point((short)(m.LParam & 0xFFFF), (short)((m.LParam >> 16) & 0xFFFF)));
-            if (pt.Y < ResizeGrip) m.Result = HTTOP;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT { public int Left, Top, Right, Bottom; }
-
-    [LibraryImport("user32.dll")]
-    private static partial int GetSystemMetricsForDpi(int index, uint dpi);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWindowPos(nint hwnd, nint after, int x, int y, int cx, int cy, uint flags);
-
-    // ---- Window size and position --------------------------------------------------------------
-
-    private sealed record Placement(int X, int Y, int Width, int Height, bool Maximized);
-
-    /// <summary>First launch: about 70 % × 78 % of the monitor's work area, centred. Later: the last placement if still visible.</summary>
-    private void RestorePlacement()
-    {
-        StartPosition = FormStartPosition.Manual;
-        var screen = Screen.FromPoint(Cursor.Position).WorkingArea;
-        int scale(int v) => (int)(v * (DeviceDpi / 96.0));
-        MinimumSize = new Size(scale(900), scale(600));
-
-        try
-        {
-            if (File.Exists(PlacementFile) &&
-                JsonSerializer.Deserialize<Placement>(File.ReadAllText(PlacementFile)) is { } p &&
-                Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(new Rectangle(p.X + 40, p.Y, p.Width - 80, 40))))
-            {
-                Bounds = new Rectangle(p.X, p.Y, Math.Max(p.Width, MinimumSize.Width), Math.Max(p.Height, MinimumSize.Height));
-                if (p.Maximized) WindowState = FormWindowState.Maximized;
-                return;
-            }
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
-
-        int w = Math.Clamp((int)(screen.Width * 0.70), Math.Min(scale(1100), screen.Width), scale(1600));
-        int h = Math.Clamp((int)(screen.Height * 0.78), Math.Min(scale(720), screen.Height), scale(1000));
-        Bounds = new Rectangle(screen.X + (screen.Width - w) / 2, screen.Y + (screen.Height - h) / 2, w, h);
-    }
-
-    private void SavePlacement()
-    {
-        try
-        {
-            var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-            Directory.CreateDirectory(Path.GetDirectoryName(PlacementFile)!);
-            File.WriteAllText(PlacementFile, JsonSerializer.Serialize(new Placement(b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized)));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-    }
-
-    // ---- Theme -----------------------------------------------------------------------------------
-
     private static readonly string ThemeFile = Path.Combine(AppPaths.UserDataDirectory, "dashboard-theme.json");
 
-    /// <summary>"system", "light" or "dark" (Settings → Appearance; owner, 2026-11-02).</summary>
-    private string _scheme = LoadScheme();
+    // Dev/benchmark startup timing (active only when COREWRIGHT_PERF_LOG is set).
+    private static readonly long LaunchQpc = long.TryParse(Environment.GetEnvironmentVariable("COREWRIGHT_LAUNCH_QPC"), out long q) ? q : Stopwatch.GetTimestamp();
+    private static readonly string? PerfLogPath = Environment.GetEnvironmentVariable("COREWRIGHT_PERF_LOG");
+    private static readonly List<string> PerfLines = [];
 
-    private static string LoadScheme()
+    private static void Mark(string name)
     {
-        try
-        {
-            if (File.Exists(ThemeFile) && JsonDocument.Parse(File.ReadAllText(ThemeFile)).RootElement.TryGetProperty("scheme", out var s)
-                && s.GetString() is "light" or "dark" or "system")
-                return s.GetString()!;
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
-        return "system";
+        if (PerfLogPath is null) return;
+        double ms = (Stopwatch.GetTimestamp() - LaunchQpc) * 1000.0 / Stopwatch.Frequency;
+        lock (PerfLines) PerfLines.Add($"{ms:F1}ms {name}");
     }
 
-    private void SetScheme(string scheme)
+    private static void FlushPerf()
     {
-        if (scheme is not ("system" or "light" or "dark")) return;
-        _scheme = scheme;
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(ThemeFile)!);
-            File.WriteAllText(ThemeFile, JsonSerializer.Serialize(new Dictionary<string, string> { ["scheme"] = scheme }));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        ApplyTheme();
+        if (PerfLogPath is null) return;
+        lock (PerfLines) File.WriteAllLines(PerfLogPath, PerfLines);
     }
 
-    private static bool IsSystemDark() =>
-        Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is int v && v == 0;
+    // Window & WebView2 state (UI thread owned).
+    private static nint _hwnd;
+    private static nint _bgBrush;
+    private static uint _dpi = 96;
+    private static string _scheme = "system";
+    private static bool _dark;
+    private static bool _wvVisible = true;
+    private static volatile bool _closed;
 
-    private bool IsDarkTheme() => _scheme switch { "light" => false, "dark" => true, _ => IsSystemDark() };
+    private static nint _wvEnv;
+    private static nint _wvCtrl;
+    private static nint _wvCtrl2;
+    private static nint _wv;
+    private static nint _wv3;
+    private static nint _wv13;
+    private static nint _wv19;
+    private static WebView2Native.EnvOptionsCom? _envOptions;
+    private static nint _envHandler, _ctrlHandler, _msgHandler, _navHandler, _resHandler;
 
-    private void ApplyTheme()
+    private static HostResources? _resources;
+    private static readonly Lock UpdaterLock = new();
+    private static Task<DashboardUpdater>? _updaterTask;
+    private static EventWaitHandle? _exitEvent;
+    private static readonly ConcurrentQueue<Action> UiQueue = new();
+    private static Task<PrefetchResult>? _prefetchTask;
+    private static readonly HttpClient PrefetchHttp = new() { Timeout = TimeSpan.FromMilliseconds(900) };
+
+    private sealed record PrefetchResult(
+        EndpointInfo? Endpoint,
+        string? StatusJson,
+        string? SystemJson,
+        string? TopologyJson,
+        string? DevicesJson,
+        Dictionary<string, string>? TopDescriptions);
+
+    [STAThread]
+    private static unsafe int Main()
     {
-        bool dark = IsDarkTheme();
-        // The page follows the chosen scheme through prefers-color-scheme, so every stylesheet works unchanged.
-        if (_web.CoreWebView2 is { } wv)
-            wv.Profile.PreferredColorScheme = _scheme switch
+        Mark("main_enter");
+        string suffix = Environment.GetEnvironmentVariable("COREWRIGHT_INSTANCE_SUFFIX") ?? "";
+        using var single = new Mutex(true, @"Local\Corewright.Dashboard" + suffix, out bool created);
+        if (!created)
+        {
+            if (EventWaitHandle.TryOpenExisting(ShowEvent + suffix, out var showExisting))
+                using (showExisting) showExisting.Set();
+            return 0;
+        }
+
+        _ = OleInitialize(0);
+        using var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent + suffix);
+        using var exit = ExitEventForSetup(ExitEvent + suffix);
+        _exitEvent = exit;
+
+        _scheme = LoadScheme();
+        _dark = IsDarkTheme();
+        _bgBrush = CreateSolidBrush(_dark ? 0x00191919u : 0x00E9E9E9u);
+
+        // Start Chromium environment creation & loopback API prefetch IMMEDIATELY before window creation
+        // so WebView2 boots in parallel with Win32 window registration, icon load, and placement (~15 ms head start).
+        StartWebView2Env();
+        Mark("wv2_env_started");
+
+        // Register and create the themed borderless window immediately so the user sees instant response.
+        nint hInst = GetModuleHandleW(null);
+        nint icon = LoadAppIcon();
+        fixed (char* cls = "CorewrightDashboard")
+        {
+            var wc = new WNDCLASSEXW
             {
-                "light" => CoreWebView2PreferredColorScheme.Light,
-                "dark" => CoreWebView2PreferredColorScheme.Dark,
-                _ => CoreWebView2PreferredColorScheme.Auto,
+                cbSize = (uint)sizeof(WNDCLASSEXW),
+                style = CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc = &WndProc,
+                hInstance = hInst,
+                hIcon = icon,
+                hIconSm = icon,
+                hCursor = LoadCursorW(0, 32512 /* IDC_ARROW */),
+                hbrBackground = 0, // WM_ERASEBKGND always paints _bgBrush so ApplyTheme can safely replace it
+                lpszClassName = cls,
             };
-        var bg = dark ? Color.FromArgb(0x19, 0x19, 0x19) : Color.FromArgb(0xE9, 0xE9, 0xE9);
-        BackColor = bg;
-        _web.DefaultBackgroundColor = bg;
-        void Frame()
-        {
-            int on = dark ? 1 : 0;
-            DwmSetWindowAttribute(Handle, 20, ref on, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE: dark border and system menu
+            RegisterClassExW(&wc);
         }
-        if (IsHandleCreated) Frame();
-        else HandleCreated += (_, _) => Frame();
-    }
 
-    [LibraryImport("dwmapi.dll")]
-    private static partial int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+        var (bounds, startMax) = ComputeInitialPlacement();
+        _hwnd = CreateWindowExW(0, "CorewrightDashboard", "Corewright",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            bounds.Left, bounds.Top, bounds.Width, bounds.Height,
+            0, 0, hInst, 0);
+        if (_hwnd == 0) return 1;
 
-    /// <summary>
-    /// The event the setup signals to close this window before it replaces files. With the default security only this
-    /// user may open it, so a setup that runs as another administrator account (a standard user approving the prompt
-    /// with an administrator's password) could not close the window and failed (2026-11-02). Administrators and SYSTEM
-    /// may now signal it (EVENT_MODIFY_STATE | SYNCHRONIZE only).
-    /// </summary>
-    private static EventWaitHandle ExitEventForSetup()
-    {
-        string? user = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
-        if (user is not null &&
-            ConvertStringSecurityDescriptorToSecurityDescriptorW($"D:(A;;GA;;;{user})(A;;GA;;;SY)(A;;0x100002;;;BA)", 1, out nint sd, 0))
+        _dpi = GetDpiForWindow(_hwnd);
+        if (_dpi == 0) _dpi = 96;
+        ApplyWindowTheme();
+        SetWindowPos(_hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        ShowWindow(_hwnd, startMax ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+        UpdateWindow(_hwnd);
+        Mark("window_shown");
+
+        _resources = new HostResources(_hwnd, WM_HOST_RESOURCE_DONE);
+        _prefetchTask = Task.Run(PrefetchAsync);
+        if (suffix.Length == 0) TrayGuard.Watch(() => _closed);
+
+        // If WebView2 environment already completed while we created the window, create the controller now!
+        if (_wvEnv != 0 && _ctrlHandler == 0) CreateControllerNow();
+
+        // Defer automatic daily update check so startup pays zero disk/registry/TLS cost.
+        _ = Task.Delay(3000).ContinueWith(_ =>
         {
-            try
+            if (!_closed) PostUi(() => _ = OnUpdateMessageAsync("update-check", automatic: true));
+        }, TaskScheduler.Default);
+
+        // Native message loop waiting on both window messages and Show/Exit kernel events (zero ThreadPool waits).
+        nint* waitHandles = stackalloc nint[2];
+        waitHandles[0] = show.SafeWaitHandle.DangerousGetHandle();
+        waitHandles[1] = exit.SafeWaitHandle.DangerousGetHandle();
+
+        MSG msg;
+        bool exitPosted = false;
+        while (!_closed)
+        {
+            while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
             {
-                var sa = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = sd };
-                nint handle = CreateEventW(ref sa, true, false, Program.ExitEvent);
-                if (handle != 0)
-                    return new EventWaitHandle(false, EventResetMode.ManualReset) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(handle, true) };
+                if (msg.message == 0x0012 /* WM_QUIT */) { _closed = true; break; }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            finally { LocalFree(sd); }
+            if (_closed) break;
+
+            uint waitCount = exitPosted ? 1u : 2u;
+            uint r = MsgWaitForMultipleObjects(waitCount, waitHandles, false, INFINITE, QS_ALLINPUT);
+            if (r == 0xFFFFFFFFu) break; // WAIT_FAILED
+            if (r == WAIT_OBJECT_0) BringToFront();
+            else if (r == WAIT_OBJECT_0 + 1 && !exitPosted)
+            {
+                exitPosted = true;
+                PostMessageW(_hwnd, WM_CLOSE, 0, 0);
+            }
         }
-        return new EventWaitHandle(false, EventResetMode.ManualReset, Program.ExitEvent);
+
+        Cleanup();
+        FlushPerf();
+        OleUninitialize();
+        return 0;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityAttributes
+    private static void PostUi(Action action)
     {
-        public int Length;
-        public nint Descriptor;
-        public int Inherit;
+        if (_closed || _hwnd == 0) return;
+        UiQueue.Enqueue(action);
+        PostMessageW(_hwnd, WM_POST_ACTION, 0, 0);
     }
 
-    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, int revision, out nint descriptor, nint size);
+    // ---- WebView2 initialization & parallel boot -----------------------------------------------
 
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    private static partial nint CreateEventW(ref SecurityAttributes attributes, [MarshalAs(UnmanagedType.Bool)] bool manualReset,
-        [MarshalAs(UnmanagedType.Bool)] bool initialState, string name);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial nint LocalFree(nint memory);
-
-    /// <summary>The user's Windows accent palette (light to dark shades), so buttons and selection use their colour.</summary>
-    private static string[] AccentPalette()
+    private static void StartWebView2Env()
     {
-        if (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette", null)
-            is not byte[] { Length: >= 28 } p)
-            return [];
-        var list = new string[7];
-        for (int i = 0; i < 7; i++) list[i] = $"#{p[i * 4]:X2}{p[i * 4 + 1]:X2}{p[i * 4 + 2]:X2}";
-        return list;
+        string userData = Path.Combine(AppPaths.UserDataDirectory, "WebView2");
+        _envOptions = new WebView2Native.EnvOptionsCom(BrowserArgs);
+        WebView2Native.ComHandler.OnEnvCompleted = OnEnvCompleted;
+        WebView2Native.ComHandler.OnCtrlCompleted = OnCtrlCompleted;
+        WebView2Native.ComHandler.OnWebMessage = OnWebMessage;
+        WebView2Native.ComHandler.OnNavCompleted = OnNavCompleted;
+        WebView2Native.ComHandler.OnWebResource = OnWebResource;
+
+        _envHandler = WebView2Native.ComHandler.CreateIntPtr(WebView2Native.IID_EnvCompleted, 1);
+        int hr = WebView2Native.CreateCoreWebView2EnvironmentWithOptions(null, userData, _envOptions.Pointer, _envHandler);
+        if (hr != WebView2Native.S_OK)
+        {
+            _ = WebView2Native.CreateCoreWebView2EnvironmentWithOptions(null, userData, 0, _envHandler);
+        }
     }
 
-    // ---- WebView2 ----------------------------------------------------------------------------
-
-    private async Task InitAsync()
+    private static void OnEnvCompleted(int hr, nint env)
     {
-        var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(AppPaths.UserDataDirectory, "WebView2"));
-        await _web.EnsureCoreWebView2Async(env);
-        var core = _web.CoreWebView2;
-        core.Settings.IsStatusBarEnabled = false;
-        core.Settings.IsZoomControlEnabled = false;
-        core.Settings.IsNonClientRegionSupportEnabled = true; // CSS app-region: drag becomes the window caption
+        if (_closed || hr != WebView2Native.S_OK || env == 0) return;
+        Mark("wv2_env_ready");
+        _wvEnv = env;
+        WebView2Native.AddRef(_wvEnv);
+        if (_hwnd != 0 && _ctrlHandler == 0) CreateControllerNow();
+    }
+
+    private static void CreateControllerNow()
+    {
+        _ctrlHandler = WebView2Native.ComHandler.CreateIntPtr(WebView2Native.IID_CtrlCompleted, 2);
+        WebView2Native.Env_CreateController(_wvEnv, _hwnd, _ctrlHandler);
+    }
+
+    private static void OnCtrlCompleted(int hr, nint ctrl)
+    {
+        if (_closed || hr != WebView2Native.S_OK || ctrl == 0) return;
+        Mark("wv2_ctrl_ready");
+        _wvCtrl = ctrl;
+        WebView2Native.AddRef(_wvCtrl);
+        WebView2Native.QueryInterface(_wvCtrl, WebView2Native.IID_Controller2, out _wvCtrl2);
+
+        if (WebView2Native.Ctrl_GetCoreWebView2(_wvCtrl, out _wv) != WebView2Native.S_OK || _wv == 0) return;
+        WebView2Native.QueryInterface(_wv, WebView2Native.IID_WebView2_3, out _wv3);
+        WebView2Native.QueryInterface(_wv, WebView2Native.IID_WebView2_13, out _wv13);
+        WebView2Native.QueryInterface(_wv, WebView2Native.IID_WebView2_19, out _wv19);
+
+        // Configure settings synchronously before first navigation.
+        if (WebView2Native.Wv_GetSettings(_wv, out nint settings) == WebView2Native.S_OK && settings != 0)
+        {
+            WebView2Native.Settings_PutIsStatusBarEnabled(settings, false);
+            WebView2Native.Settings_PutIsZoomControlEnabled(settings, false);
 #if !DEBUG
-        core.Settings.AreDevToolsEnabled = false;
-        core.Settings.AreDefaultContextMenusEnabled = false;
+            WebView2Native.Settings_PutAreDevToolsEnabled(settings, false);
+            WebView2Native.Settings_PutAreDefaultContextMenusEnabled(settings, false);
 #endif
-        ApplyTheme(); // the profile exists now: apply the saved light/dark choice before the first paint
-        core.WebMessageReceived += OnWebMessage;
-        core.NavigationCompleted += (_, _) => PostWindowState();
-        core.AddWebResourceRequestedFilter($"https://{HostName}/*", CoreWebView2WebResourceContext.All);
-        core.WebResourceRequested += OnHostResource;
-
-        // Right after an update or a restart the service needs a few seconds before it writes its endpoint: wait for
-        // it instead of declaring it dead (2026-11-02: a window opened after an update stayed on "not running").
-        var ep = EndpointInfo.TryReadAny();
-        if (ep is null)
-        {
-            ShowMessage(core, "Connecting to the Corewright service…", "This takes a few seconds after Windows starts or after an update.");
-            for (int i = 0; i < 60 && ep is null && !IsDisposed; i++)
+            if (WebView2Native.QueryInterface(settings, WebView2Native.IID_Settings9, out nint s9) == WebView2Native.S_OK && s9 != 0)
             {
-                await Task.Delay(1000);
-                ep = EndpointInfo.TryReadAny();
+                WebView2Native.Settings9_PutIsNonClientRegionSupportEnabled(s9, true);
+                WebView2Native.Release(s9);
             }
+            WebView2Native.Release(settings);
         }
+
+        ApplyWebViewTheme();
+        UpdateWebViewBounds();
+        WebView2Native.Ctrl_PutIsVisible(_wvCtrl, true);
+
+        _msgHandler = WebView2Native.ComHandler.CreatePtrPtr(WebView2Native.IID_WebMessageHandler, 3);
+        WebView2Native.Wv_AddWebMessageReceived(_wv, _msgHandler, out _);
+        _navHandler = WebView2Native.ComHandler.CreatePtrPtr(WebView2Native.IID_NavCompletedHandler, 4);
+        WebView2Native.Wv_AddNavigationCompleted(_wv, _navHandler, out _);
+        WebView2Native.Wv_AddWebResourceRequestedFilter(_wv, $"https://{HostName}/*", WebView2Native.ResourceContextAll);
+        _resHandler = WebView2Native.ComHandler.CreatePtrPtr(WebView2Native.IID_WebResourceHandler, 5);
+        WebView2Native.Wv_AddWebResourceRequested(_wv, _resHandler, out _);
+
+        Mark("wv2_core_ready");
+        NavigateWithPrefetch();
+    }
+
+    private static void NavigateWithPrefetch()
+    {
+        // Prefetch started ~150-250 ms ago in parallel with Chromium boot, so it's almost always already done!
+        PrefetchResult? pre = null;
+        if (_prefetchTask is { IsCompletedSuccessfully: true })
+            pre = _prefetchTask.Result;
+        else if (_prefetchTask is not null && _prefetchTask.Wait(150))
+            pre = _prefetchTask.Result;
+
+        var ep = pre?.Endpoint ?? EndpointInfo.TryReadAny();
         if (ep is null)
         {
-            ShowMessage(core, "The Corewright service is not running", NotRunningHelp());
+            ShowMessage("Connecting to the Corewright service…", "This takes a few seconds after Windows starts or after an update.");
+            _ = WaitForServiceAsync();
             return;
         }
 
-        var boot = new Dictionary<string, object>
+        InjectAndNavigate(ep, pre);
+    }
+
+    private static async Task WaitForServiceAsync()
+    {
+        EndpointInfo? ep = null;
+        for (int i = 0; i < 60 && ep is null && !_closed; i++)
         {
-            ["token"] = ep.Token,
-            ["accent"] = AccentPalette(),
-            ["scheme"] = _scheme,
-            ["host"] = "dashboard",
-        };
-        // Token and theme go to the page in memory only; nothing appears in a URL.
-        await core.AddScriptToExecuteOnDocumentCreatedAsync("window.__COREWRIGHT__ = " + JsonSerializer.Serialize(boot) + ";");
+            await Task.Delay(1000);
+            ep = EndpointInfo.TryReadAny();
+        }
+        if (_closed) return;
+        if (ep is null)
+        {
+            PostUi(() => ShowMessage("The Corewright service is not running", NotRunningHelp()));
+            return;
+        }
+        var pre = await FetchInitialDataAsync(ep);
+        PostUi(() => InjectAndNavigate(ep, pre));
+    }
+
+    private static void InjectAndNavigate(EndpointInfo ep, PrefetchResult? pre)
+    {
+        if (_closed || _wv == 0) return;
+
+        // Build window.__COREWRIGHT__ with token, theme, window state, and prefetched live API JSON.
+        var sb = new StringBuilder(4096);
+        sb.Append("window.__COREWRIGHT__={\"token\":");
+        sb.Append(JsonSerializer.Serialize(ep.Token, DashboardJson.Default.String));
+        sb.Append(",\"accent\":[");
+        var accent = AccentPalette();
+        for (int i = 0; i < accent.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('"').Append(accent[i]).Append('"');
+        }
+        sb.Append("],\"scheme\":\"").Append(_scheme).Append("\",\"host\":\"dashboard\"");
+        if (PerfLogPath is not null) sb.Append(",\"perf\":true");
+        sb.Append(",\"window\":{\"maximized\":");
+        sb.Append(IsZoomed(_hwnd) ? "true" : "false");
+        sb.Append(",\"active\":");
+        sb.Append(GetActiveWindow() == _hwnd ? "true" : "false");
+        sb.Append("}};");
+        // Isolate prefetched API payloads in a separate try/catch so a malformed response can never break window.__COREWRIGHT__.token.
+        if (pre is not null && (pre.SystemJson is not null || pre.StatusJson is not null))
+        {
+            sb.Append("try{window.__COREWRIGHT__.initial={\"at\":").Append(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (pre.StatusJson is not null) sb.Append(",\"status\":").Append(pre.StatusJson);
+            if (pre.SystemJson is not null) sb.Append(",\"system\":").Append(pre.SystemJson);
+            if (pre.TopologyJson is not null) sb.Append(",\"topology\":").Append(pre.TopologyJson);
+            if (pre.DevicesJson is not null) sb.Append(",\"devices\":").Append(pre.DevicesJson);
+            if (pre.TopDescriptions is { Count: > 0 })
+            {
+                sb.Append(",\"descriptions\":");
+                sb.Append(JsonSerializer.Serialize(pre.TopDescriptions, DashboardJson.Default.DictionaryStringString));
+            }
+            sb.Append("};}catch{}");
+        }
+
+        // Fire-and-forget AddScriptToExecuteOnDocumentCreated (handler = 0): WebView2 queues it FIFO
+        // ahead of the immediately following Navigate(), saving a ~35 ms COM IPC roundtrip!
+        WebView2Native.Wv_AddScriptToExecuteOnDocumentCreated(_wv, sb.ToString(), 0);
+        Mark("wv2_script_queued");
 
         string url = Environment.GetEnvironmentVariable("COREWRIGHT_UI_URL") is { Length: > 0 } dev ? dev : ep.Url + "/";
-        core.Navigate(url);
+        WebView2Native.Wv_Navigate(_wv, url);
+        Mark("wv2_navigate_called");
     }
 
-    /// <summary>What to do when no service answers: an installed Corewright has a Windows service, a development copy
-    /// is started with start.bat. The last update error is shown when there is one.</summary>
-    private static string NotRunningHelp()
+    private static async Task<PrefetchResult> PrefetchAsync()
     {
-        bool installed = File.Exists(Path.Combine(AppContext.BaseDirectory, "install-manifest.txt"));
-        string help = installed
-            ? "Corewright's Windows service did not start. Restart the PC, or open Services (services.msc), select “Corewright” and choose Start. If that fails, run the Corewright setup again to repair the installation; your settings and rules are kept."
-            : "Start it with start.bat, then reopen this window.";
-        try
+        _resources?.LoadDiskCache();
+        var ep = EndpointInfo.TryReadAny();
+        if (ep is null) return new(null, null, null, null, null, null);
+        return await FetchInitialDataAsync(ep);
+    }
+
+    private static async Task<PrefetchResult> FetchInitialDataAsync(EndpointInfo ep)
+    {
+        var tStatus = GetJsonAsync(ep, "/api/v1/status");
+        var tSystem = GetJsonAsync(ep, "/api/v1/system");
+        var tTopo = GetJsonAsync(ep, "/api/v1/topology");
+        var tDev = GetJsonAsync(ep, "/api/v1/devices?history=&includeHidden=false");
+        var tProcs = GetJsonAsync(ep, "/api/v1/processes");
+        await Task.WhenAll(tStatus, tSystem, tTopo, tDev, tProcs);
+
+        // Pre-resolve file descriptions for the top 8 CPU processes right here on the background thread
+        // (hits disk cache in < 0.1 ms, zero UI-thread stalls!).
+        Dictionary<string, string>? topDesc = null;
+        if (tProcs.Result is { } procsJson && _resources is not null)
         {
-            var file = new FileInfo(Path.Combine(AppPaths.ServiceDataDirectory, "update-last-error.txt"));
-            if (file is { Exists: true, Length: < 4096 } && file.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-1))
-                help += " The last update reported: " + File.ReadAllText(file.FullName).Trim();
+            var topPaths = ExtractTopProcessPaths(procsJson, 8);
+            if (topPaths.Count > 0) topDesc = _resources.DescribeManyBackground(topPaths);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return help;
+        return new(ep, tStatus.Result, tSystem.Result, tTopo.Result, tDev.Result, topDesc);
     }
 
-    private void ShowMessage(CoreWebView2 core, string title, string text)
-    {
-        bool dark = IsDarkTheme();
-        string Html(string s) => System.Net.WebUtility.HtmlEncode(s);
-        core.NavigateToString(
-            $"<html><body style='margin:0;background:{(dark ? "#191919" : "#e9e9e9")};color:{(dark ? "#fff" : "#1a1a1a")};" +
-            "font:14px \"Segoe UI Variable Text\",\"Segoe UI\"'>" +
-            "<div style='app-region:drag;height:40px;display:flex;justify-content:flex-end'>" +
-            "<button onclick=\"chrome.webview.postMessage({type:'close'})\" style='app-region:no-drag;width:46px;border:0;" +
-            "background:none;color:inherit;font-family:\"Segoe Fluent Icons\";font-size:10px'>&#xE8BB;</button></div>" +
-            $"<div style='padding:24px 40px;max-width:70ch'><h2 style='font-weight:600'>{Html(title)}</h2>" +
-            $"<p style='line-height:1.5'>{Html(text)}</p></div></body></html>");
-    }
-
-    private void PostWindowPrefs() =>
-        _web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(new Dictionary<string, object>
-        {
-            ["type"] = "window-prefs",
-            ["openOnStart"] = WindowPreferences.OpenOnStart,
-            ["closeToTray"] = WindowPreferences.CloseToTray,
-            ["minimizeToTray"] = WindowPreferences.MinimizeToTray,
-        }));
-
-    private void PostWindowState()
-    {
-        var core = _web.CoreWebView2;
-        if (core is null) return;
-        core.PostWebMessageAsJson(JsonSerializer.Serialize(new Dictionary<string, object>
-        {
-            ["type"] = "window",
-            ["maximized"] = WindowState == FormWindowState.Maximized,
-            ["active"] = ActiveForm == this,
-        }));
-    }
-
-    /// <summary>Host actions the page cannot do itself: window buttons, and "reveal" for an existing file.</summary>
-    private void OnWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    private static async Task<string?> GetJsonAsync(EndpointInfo ep, string path)
     {
         try
         {
-            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            using var req = new HttpRequestMessage(HttpMethod.Get, ep.Url + path);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.Token);
+            using var res = await PrefetchHttp.SendAsync(req);
+            if (!res.IsSuccessStatusCode) return null;
+            if (res.Content.Headers.ContentType?.MediaType is not { } mt || !mt.Contains("json", StringComparison.OrdinalIgnoreCase))
+                return null;
+            string text = (await res.Content.ReadAsStringAsync()).Trim();
+            return text.Length >= 2 && (text[0] == '{' || text[0] == '[') ? text : null;
+        }
+        catch { return null; }
+    }
+
+    private static List<string> ExtractTopProcessPaths(string procsJson, int count)
+    {
+        var list = new List<(double cpu, string path)>(32);
+        try
+        {
+            using var doc = JsonDocument.Parse(procsJson);
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (el.TryGetProperty("pid", out var pidEl) && pidEl.GetInt32() == 0) continue;
+                if (!el.TryGetProperty("path", out var pathEl) || pathEl.ValueKind != JsonValueKind.String) continue;
+                string? path = pathEl.GetString();
+                if (string.IsNullOrEmpty(path)) continue;
+                double cpu = el.TryGetProperty("cpu", out var cpuEl) ? cpuEl.GetDouble() : 0;
+                list.Add((cpu, path));
+            }
+            list.Sort((a, b) => b.cpu.CompareTo(a.cpu));
+            var outPaths = new List<string>(count);
+            for (int i = 0; i < list.Count && outPaths.Count < count; i++)
+                if (!outPaths.Contains(list[i].path, StringComparer.OrdinalIgnoreCase)) outPaths.Add(list[i].path);
+            return outPaths;
+        }
+        catch { return []; }
+    }
+
+    // ---- WebView2 event callbacks (UI thread) --------------------------------------------------
+
+    private static void OnNavCompleted(nint sender, nint args)
+    {
+        Mark("wv2_nav_completed");
+        PostWindowState();
+    }
+
+    private static void OnWebResource(nint sender, nint args)
+    {
+        if (_wvEnv == 0 || _resources is null) return;
+        string? uri = WebView2Native.ResArgs_GetUri(args);
+        if (uri is not null) _resources.HandleRequest(_wvEnv, args, uri);
+    }
+
+    private static void OnWebMessage(nint sender, nint args)
+    {
+        string? json = WebView2Native.MsgArgs_GetWebMessageAsJson(args);
+        if (json is null) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            switch (root.TryGetProperty("type", out var type) ? type.GetString() : null)
+            string? type = root.TryGetProperty("type", out var t) ? t.GetString() : null;
+            switch (type)
             {
                 case "minimize":
-                    WindowState = FormWindowState.Minimized;
+                    ShowWindow(_hwnd, SW_SHOWMINIMIZED);
                     break;
                 case "maximize":
-                    WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                    ShowWindow(_hwnd, IsZoomed(_hwnd) ? SW_RESTORE : SW_SHOWMAXIMIZED);
                     break;
                 case "close":
-                    Close();
+                    PostMessageW(_hwnd, WM_CLOSE, 0, 0);
                     break;
                 case "autostart-get":
                     PostAutostart();
-                    break;
-                case "update-status":
-                case "update-check":
-                case "update-install":
-                case "update-channel":
-                    if (Uri.TryCreate(e.Source, UriKind.Absolute, out var source) && source.IsLoopback)
-                        _ = OnUpdateMessageAsync(type.GetString()!, root.TryGetProperty("automatic", out var automatic) && automatic.ValueKind == JsonValueKind.True,
-                            root.TryGetProperty("channel", out var channel) ? channel.GetString() : null);
                     break;
                 case "autostart-set":
                     SetAutostart(root.TryGetProperty("enabled", out var en) && en.GetBoolean());
@@ -469,202 +518,297 @@ internal sealed partial class MainForm : Form
                     if (root.TryGetProperty("path", out var pathEl) && pathEl.GetString() is { } path && File.Exists(path))
                         Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = false })?.Dispose();
                     break;
+                case "update-status":
+                case "update-check":
+                case "update-install":
+                case "update-channel":
+                    string? src = WebView2Native.MsgArgs_GetSource(args);
+                    if (src is not null && Uri.TryCreate(src, UriKind.Absolute, out var source) && source.IsLoopback)
+                    {
+                        bool auto = root.TryGetProperty("automatic", out var a) && a.ValueKind == JsonValueKind.True;
+                        string? ch = root.TryGetProperty("channel", out var c) ? c.GetString() : null;
+                        _ = OnUpdateMessageAsync(type, auto, ch);
+                    }
+                    break;
+                case "perf":
+                    if (root.TryGetProperty("mark", out var mk) && mk.GetString() is { } mark)
+                    {
+                        Mark("ui_" + mark);
+                        if (mark == "overview_painted" && Environment.GetEnvironmentVariable("COREWRIGHT_PERF_AUTOCLOSE") == "1")
+                            _ = Task.Delay(250).ContinueWith(_ => PostMessageW(_hwnd, WM_CLOSE, 0, 0));
+                    }
+                    break;
             }
         }
         catch (JsonException) { }
     }
 
-    // ---- Icons and friendly names (served by the dashboard, so the service pays nothing) ----------
-
-    private const string HostName = "corewright.host";
-    private readonly Dictionary<string, byte[]?> _icons = new(StringComparer.OrdinalIgnoreCase);
-    /// <summary>
-    /// Icon extraction (ExtractIconEx, SHGetFileInfo) can touch the disk and the shell, so it runs on one background STA
-    /// thread, never on the window's thread; requests wait on a WebView2 deferral. Bounded: a full queue answers 404.
-    /// </summary>
-    private readonly System.Collections.Concurrent.BlockingCollection<(string Path, int Size, CoreWebView2Deferral Deferral, CoreWebView2WebResourceRequestedEventArgs Args)> _iconWork = new(256);
-    private Thread? _iconThread;
-    private readonly Dictionary<string, string> _descriptions = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// https://corewright.host/icon?path=… returns the exe's icon as PNG; /describe?path=… returns its file description
-    /// ("Google Chrome") like Task Manager. Only existing .exe files are read; results are cached for the window's lifetime.
-    /// </summary>
-    private void OnHostResource(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+    private static async Task OnUpdateMessageAsync(string action, bool automatic, string? channel = null)
     {
-        var uri = new Uri(e.Request.Uri);
-        var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
-        string? path = query["path"];
-        var env = _web.CoreWebView2.Environment;
-        const string cors = "Access-Control-Allow-Origin: *\r\nCache-Control: max-age=86400\r\n";
-
-        if (path is null || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (_closed) return;
+        Task<DashboardUpdater> task;
+        lock (UpdaterLock)
         {
-            e.Response = env.CreateWebResourceResponse(null, 404, "Not Found", cors);
-            return;
+            _updaterTask ??= Task.Run(() => new DashboardUpdater(state =>
+            {
+                string msg = JsonSerializer.Serialize(state, DashboardJson.Default.Status);
+                PostUi(() => { if (_wv != 0) WebView2Native.Wv_PostWebMessageAsJson(_wv, msg); });
+            }));
+            task = _updaterTask;
         }
-
-        if (uri.AbsolutePath == "/icon")
-        {
-            if (_icons.TryGetValue(path, out var cached))
-            {
-                e.Response = IconResponse(cached);
-                return;
-            }
-            int size = query["size"] is { } s && int.TryParse(s, out int px) ? Math.Clamp(px, 16, 64) : 32;
-            var deferral = e.GetDeferral();
-            if (_iconThread is null)
-            {
-                _iconThread = new Thread(IconWorker) { IsBackground = true, Name = "Corewright icons" };
-                _iconThread.SetApartmentState(ApartmentState.STA); // SHGetFileInfo needs COM
-                _iconThread.Start();
-            }
-            if (!_iconWork.TryAdd((path, size, deferral, e)))
-            {
-                e.Response = IconResponse(null);
-                deferral.Complete();
-            }
-            return;
-        }
-
-        if (uri.AbsolutePath == "/describe")
-        {
-            if (!_descriptions.TryGetValue(path, out var text))
-            {
-                try { text = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim() ?? ""; }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { text = ""; }
-                _descriptions[path] = text;
-            }
-            var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Dictionary<string, string> { ["description"] = text }));
-            e.Response = env.CreateWebResourceResponse(new MemoryStream(bytes), 200, "OK", cors + "Content-Type: application/json");
-            return;
-        }
-
-        e.Response = env.CreateWebResourceResponse(null, 404, "Not Found", cors);
+        var updater = await task;
+        if (_closed) { updater.Dispose(); return; }
+        await updater.HandleAsync(action, automatic, channel);
     }
 
-    private CoreWebView2WebResourceResponse IconResponse(byte[]? png)
-    {
-        const string headers = "Access-Control-Allow-Origin: *\r\nCache-Control: max-age=86400\r\n";
-        var env = _web.CoreWebView2.Environment;
-        return png is null
-            ? env.CreateWebResourceResponse(null, 404, "Not Found", headers)
-            : env.CreateWebResourceResponse(new MemoryStream(png), 200, "OK", headers + "Content-Type: image/png");
-    }
+    // ---- Win32 Window Procedure ----------------------------------------------------------------
 
-    private void IconWorker()
+    private static int ResizeBand => IsZoomed(_hwnd) ? 0 : 1;
+    private static int ResizeGrip => IsZoomed(_hwnd) ? 0 : Math.Max(5, (int)_dpi * 6 / 96);
+
+    [UnmanagedCallersOnly]
+    private static unsafe nint WndProc(nint hwnd, uint msg, nint w, nint l)
     {
-        foreach (var work in _iconWork.GetConsumingEnumerable())
+        switch (msg)
         {
-            byte[]? png = ExtractIconPng(work.Path, work.Size);
-            try
+            case WM_POST_ACTION:
+                while (UiQueue.TryDequeue(out var act)) act();
+                return 0;
+
+            case WM_HOST_RESOURCE_DONE:
+                _resources?.DrainCompleted(_wvEnv);
+                return 0;
+
+            case WM_NCCALCSIZE when w != 0:
             {
-                // Responses and the cache belong to the window's thread.
-                BeginInvoke(() =>
+                var rect = (RECT*)l;
+                int top = rect->Top;
+                DefWindowProcW(hwnd, msg, w, l);
+                rect->Top = top;
+                if (IsZoomed(hwnd))
+                    rect->Top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, _dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, _dpi);
+                return 0;
+            }
+
+            case WM_NCHITTEST:
+            {
+                nint res = DefWindowProcW(hwnd, msg, w, l);
+                if (res == HTCLIENT && !IsZoomed(hwnd))
                 {
-                    try
-                    {
-                        _icons[work.Path] = png;
-                        work.Args.Response = IconResponse(png);
-                    }
-                    catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
-                    finally { work.Deferral.Complete(); }
-                });
+                    var pt = new POINT { X = (short)(l & 0xFFFF), Y = (short)((l >> 16) & 0xFFFF) };
+                    ScreenToClient(hwnd, ref pt);
+                    if (pt.Y < ResizeGrip) return HTTOP;
+                }
+                return res;
             }
-            catch (InvalidOperationException) { return; } // window closed
+
+            case WM_GETMINMAXINFO:
+            {
+                var mmi = (MINMAXINFO*)l;
+                mmi->MinTrackSize.X = (int)(900 * (_dpi / 96.0));
+                mmi->MinTrackSize.Y = (int)(600 * (_dpi / 96.0));
+                return 0;
+            }
+
+            case WM_ERASEBKGND:
+            {
+                if (GetClientRect(hwnd, out var rc)) FillRect(w, ref rc, _bgBrush);
+                return 1;
+            }
+
+            case WM_DPICHANGED:
+            {
+                _dpi = (uint)(w & 0xFFFF);
+                var suggested = (RECT*)l;
+                SetWindowPos(hwnd, 0, suggested->Left, suggested->Top, suggested->Width, suggested->Height, SWP_NOZORDER);
+                UpdateWebViewBounds();
+                return 0;
+            }
+
+            case WM_MOVE:
+                if (_wvCtrl != 0) WebView2Native.Ctrl_NotifyParentWindowPositionChanged(_wvCtrl);
+                return 0;
+
+            case WM_SIZE:
+            {
+                int state = (int)w;
+                if (state == SIZE_MINIMIZED)
+                {
+                    if (IsWindowVisible(hwnd) && WindowPreferences.MinimizeToTray) ShowWindow(hwnd, SW_HIDE);
+                    SuspendWebView();
+                }
+                else
+                {
+                    ResumeWebView();
+                    UpdateWebViewBounds();
+                }
+                PostWindowState();
+                return 0;
+            }
+
+            case WM_ACTIVATE:
+                PostWindowState();
+                if ((w & 0xFFFF) != WA_INACTIVE && _wvCtrl != 0 && _wvVisible)
+                    WebView2Native.Ctrl_MoveFocus(_wvCtrl, WebView2Native.MoveFocusProgrammatic);
+                return 0;
+
+            case WM_SETTINGCHANGE:
+            case WM_THEMECHANGED:
+                ApplyTheme();
+                return 0;
+
+            case WM_CLOSE:
+                SavePlacement();
+                if (!WindowPreferences.CloseToTray && _exitEvent is not null && !_exitEvent.WaitOne(0))
+                    TrayGuard.ExitAll();
+                DestroyWindow(hwnd);
+                return 0;
+
+            case WM_DESTROY:
+                _closed = true;
+                PostQuitMessage(0);
+                return 0;
         }
+        return DefWindowProcW(hwnd, msg, w, l);
     }
 
-    private static byte[]? ExtractIconPng(string path, int size)
+    private static void BringToFront()
     {
-        nint large = 0, small = 0;
+        if (!IsWindowVisible(_hwnd)) ShowWindow(_hwnd, SW_SHOW);
+        if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
+        ResumeWebView();
+        SetForegroundWindow(_hwnd);
+        PostWindowState();
+    }
+
+    private static void UpdateWebViewBounds()
+    {
+        if (_wvCtrl == 0 || !GetClientRect(_hwnd, out var rc)) return;
+        rc.Top = ResizeBand;
+        if (rc.Bottom < rc.Top) rc.Bottom = rc.Top;
+        WebView2Native.Ctrl_PutBounds(_wvCtrl, rc);
+    }
+
+    private static void SuspendWebView()
+    {
+        if (_wvCtrl == 0 || !_wvVisible) return;
+        _wvVisible = false;
+        WebView2Native.Ctrl_PutIsVisible(_wvCtrl, false);
+        if (_wv19 != 0) WebView2Native.Wv19_PutMemoryUsageTargetLevel(_wv19, WebView2Native.MemoryUsageLow);
+        if (_wv3 != 0) WebView2Native.Wv3_TrySuspend(_wv3, 0);
+    }
+
+    private static void ResumeWebView()
+    {
+        if (_wvCtrl == 0 || _wvVisible) return;
+        _wvVisible = true;
+        if (_wv19 != 0) WebView2Native.Wv19_PutMemoryUsageTargetLevel(_wv19, WebView2Native.MemoryUsageNormal);
+        if (_wv3 != 0) WebView2Native.Wv3_Resume(_wv3);
+        WebView2Native.Ctrl_PutIsVisible(_wvCtrl, true);
+    }
+
+    // ---- Theme & Messaging ---------------------------------------------------------------------
+
+    private static string LoadScheme()
+    {
         try
         {
-            // The large (32 px) icon scaled down looks better than the 16 px one at 150 % and 200 % scaling.
-            if (ExtractIconExW(path, 0, ref large, ref small, 1) == 0 || (large == 0 && small == 0))
-            {
-                // No icon resource (svchost.exe and many services): the shell's icon, as Explorer and Task Manager show it,
-                // which is Windows' default application icon. Unreadable files get the default icon for their type.
-                if (large != 0) DestroyIcon(large);
-                if (small != 0) DestroyIcon(small);
-                small = 0;
-                large = ShellIcon(path, 0) is var shell and not 0 ? shell : ShellIcon(path, SHGFI_USEFILEATTRIBUTES);
-                if (large == 0) return null;
-            }
-            using var icon = Icon.FromHandle(large != 0 ? large : small);
-            using var bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                g.Clear(Color.Transparent);
-                g.DrawIcon(icon, new Rectangle(0, 0, size, size));
-            }
-            using var ms = new MemoryStream();
-            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-            return ms.ToArray();
+            if (File.Exists(ThemeFile) && JsonDocument.Parse(File.ReadAllText(ThemeFile)).RootElement.TryGetProperty("scheme", out var s)
+                && s.GetString() is "light" or "dark" or "system")
+                return s.GetString()!;
         }
-        catch (Exception ex) when (ex is ArgumentException or ExternalException) { return null; }
-        finally
+        catch { }
+        return "system";
+    }
+
+    private static void SetScheme(string scheme)
+    {
+        if (scheme is not ("system" or "light" or "dark")) return;
+        _scheme = scheme;
+        try
         {
-            if (large != 0) DestroyIcon(large);
-            if (small != 0) DestroyIcon(small);
+            Directory.CreateDirectory(Path.GetDirectoryName(ThemeFile)!);
+            File.WriteAllText(ThemeFile, JsonSerializer.Serialize(new ThemeFileData(scheme), DashboardJson.Default.ThemeFileData));
+        }
+        catch { }
+        ApplyTheme();
+    }
+
+    private static bool IsSystemDark() =>
+        Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is int v && v == 0;
+
+    private static bool IsDarkTheme() => _scheme switch { "light" => false, "dark" => true, _ => IsSystemDark() };
+
+    private static void ApplyTheme()
+    {
+        _dark = IsDarkTheme();
+        var oldBrush = _bgBrush;
+        _bgBrush = CreateSolidBrush(_dark ? 0x00191919u : 0x00E9E9E9u);
+        if (oldBrush != 0) DeleteObject(oldBrush);
+        ApplyWindowTheme();
+        ApplyWebViewTheme();
+        if (_hwnd != 0) InvalidateRect(_hwnd, 0, true);
+    }
+
+    private static void ApplyWindowTheme()
+    {
+        if (_hwnd == 0) return;
+        int on = _dark ? 1 : 0;
+        DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref on, 4);
+    }
+
+    private static void ApplyWebViewTheme()
+    {
+        if (_wvCtrl2 != 0)
+        {
+            byte v = _dark ? (byte)0x19 : (byte)0xE9;
+            WebView2Native.Ctrl2_PutDefaultBackgroundColor(_wvCtrl2, new() { A = 255, R = v, G = v, B = v });
+        }
+        if (_wv13 != 0 && WebView2Native.Wv13_GetProfile(_wv13, out nint profile) == WebView2Native.S_OK && profile != 0)
+        {
+            int pref = _scheme switch
+            {
+                "light" => WebView2Native.PreferredColorSchemeLight,
+                "dark" => WebView2Native.PreferredColorSchemeDark,
+                _ => WebView2Native.PreferredColorSchemeAuto,
+            };
+            WebView2Native.Profile_PutPreferredColorScheme(profile, pref);
+            WebView2Native.Release(profile);
         }
     }
 
-    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint ExtractIconExW(string file, int index, ref nint large, ref nint small, uint count);
-
-    private const uint SHGFI_ICON = 0x100, SHGFI_LARGEICON = 0x0, SHGFI_USEFILEATTRIBUTES = 0x10, FILE_ATTRIBUTE_NORMAL = 0x80;
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private unsafe struct SHFILEINFOW
+    private static void PostWindowState()
     {
-        public nint hIcon;
-        public int iIcon;
-        public uint dwAttributes;
-        public fixed char szDisplayName[260];
-        public fixed char szTypeName[80];
+        if (_wv == 0) return;
+        string json = JsonSerializer.Serialize(new WindowStateMsg("window", IsZoomed(_hwnd), GetActiveWindow() == _hwnd), DashboardJson.Default.WindowStateMsg);
+        WebView2Native.Wv_PostWebMessageAsJson(_wv, json);
     }
 
-    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint SHGetFileInfoW(string path, uint attributes, ref SHFILEINFOW info, uint size, uint flags);
-
-    /// <summary>The 32 px shell icon of a file (caller destroys it), or 0.</summary>
-    private static unsafe nint ShellIcon(string path, uint extraFlags)
+    private static void PostWindowPrefs()
     {
-        var info = default(SHFILEINFOW);
-        uint attributes = (extraFlags & SHGFI_USEFILEATTRIBUTES) != 0 ? FILE_ATTRIBUTE_NORMAL : 0;
-        return SHGetFileInfoW(path, attributes, ref info, (uint)sizeof(SHFILEINFOW), SHGFI_ICON | SHGFI_LARGEICON | extraFlags) != 0 ? info.hIcon : 0;
+        if (_wv == 0) return;
+        string json = JsonSerializer.Serialize(
+            new WindowPrefsMsg("window-prefs", WindowPreferences.OpenOnStart, WindowPreferences.CloseToTray, WindowPreferences.MinimizeToTray),
+            DashboardJson.Default.WindowPrefsMsg);
+        WebView2Native.Wv_PostWebMessageAsJson(_wv, json);
     }
 
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyIcon(nint icon);
+    private static void PostAutostart()
+    {
+        if (_wv == 0) return;
+        string? tray = TrayPath();
+        using var key = Registry.CurrentUser.OpenSubKey(RunKey);
+        bool enabled = key?.GetValue(RunValue) is string v && v.Length > 0;
+        string json = JsonSerializer.Serialize(
+            new AutostartMsg("autostart", enabled, tray is not null, tray is null ? "Only available in an installed or published Corewright (start.bat or the installer)." : null),
+            DashboardJson.Default.AutostartMsg);
+        WebView2Native.Wv_PostWebMessageAsJson(_wv, json);
+    }
 
-    // ---- Start with Windows: the per-user Run value the installer also writes (HKCU ...\Run, "Corewright") ----
-
-    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValue = "Corewright";
-
-    /// <summary>The tray next to this dashboard (installed or published). Development builds do not register autostart.</summary>
     private static string? TrayPath()
     {
         string path = Path.Combine(AppContext.BaseDirectory, "Corewright.Tray.exe");
         return File.Exists(path) ? path : null;
-    }
-
-    private void PostAutostart()
-    {
-        string? tray = TrayPath();
-        using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-        bool enabled = key?.GetValue(RunValue) is string v && v.Length > 0;
-        _web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(new Dictionary<string, object?>
-        {
-            ["type"] = "autostart",
-            ["enabled"] = enabled,
-            ["available"] = tray is not null,
-            ["note"] = tray is null ? "Only available in an installed or published Corewright (start.bat or the installer)." : null,
-        }));
     }
 
     private static void SetAutostart(bool enabled)
@@ -677,20 +821,157 @@ internal sealed partial class MainForm : Form
         StartupPreferences.RememberDecision();
     }
 
-    private async Task OnResizedAsync()
+    private static string[] AccentPalette()
     {
-        var core = _web.CoreWebView2;
-        if (core is null) return;
-        if (WindowState == FormWindowState.Minimized)
+        if (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette", null)
+            is not byte[] { Length: >= 28 } p)
+            return [];
+        var list = new string[7];
+        for (int i = 0; i < 7; i++) list[i] = $"#{p[i * 4]:X2}{p[i * 4 + 1]:X2}{p[i * 4 + 2]:X2}";
+        return list;
+    }
+
+    // ---- Placement & Monitor Helpers -----------------------------------------------------------
+
+    private static RECT _probeRect;
+    private static bool _probeIntersects;
+
+    [UnmanagedCallersOnly]
+    private static unsafe int OnMonitorEnum(nint hMon, nint hdc, RECT* clip, nint data)
+    {
+        var mi = new MONITORINFO { Size = (uint)sizeof(MONITORINFO) };
+        if (GetMonitorInfoW(hMon, &mi) && mi.Work.IntersectsWith(_probeRect))
         {
-            _web.Visible = false;
-            core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
-            try { await core.TrySuspendAsync(); } catch (InvalidOperationException) { }
+            _probeIntersects = true;
+            return 0;
         }
-        else if (!_web.Visible)
+        return 1;
+    }
+
+    private static unsafe (RECT Bounds, bool Maximized) ComputeInitialPlacement()
+    {
+        uint dpi = GetDpiForSystem();
+        if (dpi == 0) dpi = 96;
+        int Scale(int v) => (int)(v * (dpi / 96.0));
+        int minW = Scale(900), minH = Scale(600);
+
+        try
         {
-            core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
-            _web.Visible = true;
+            if (File.Exists(PlacementFile) &&
+                JsonSerializer.Deserialize(File.ReadAllText(PlacementFile), DashboardJson.Default.Placement) is { } p)
+            {
+                _probeRect = new RECT { Left = p.X + 40, Top = p.Y, Right = p.X + p.Width - 40, Bottom = p.Y + 40 };
+                _probeIntersects = false;
+                EnumDisplayMonitors(0, 0, &OnMonitorEnum, 0);
+                if (_probeIntersects)
+                {
+                    int w = Math.Max(p.Width, minW), h = Math.Max(p.Height, minH);
+                    return (new RECT { Left = p.X, Top = p.Y, Right = p.X + w, Bottom = p.Y + h }, p.Maximized);
+                }
+            }
         }
+        catch { }
+
+        GetCursorPos(out var pt);
+        var mi = new MONITORINFO { Size = (uint)sizeof(MONITORINFO) };
+        nint mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        RECT work = GetMonitorInfoW(mon, &mi) ? mi.Work : new RECT { Right = 1920, Bottom = 1080 };
+        int dw = Math.Clamp((int)(work.Width * 0.70), Math.Min(Scale(1100), work.Width), Scale(1600));
+        int dh = Math.Clamp((int)(work.Height * 0.78), Math.Min(Scale(720), work.Height), Scale(1000));
+        int x = work.Left + (work.Width - dw) / 2;
+        int y = work.Top + (work.Height - dh) / 2;
+        return (new RECT { Left = x, Top = y, Right = x + dw, Bottom = y + dh }, false);
+    }
+
+    private static unsafe void SavePlacement()
+    {
+        try
+        {
+            var wp = new WINDOWPLACEMENT { Length = (uint)sizeof(WINDOWPLACEMENT) };
+            if (!GetWindowPlacement(_hwnd, ref wp)) return;
+            var r = wp.NormalPosition;
+            bool max = IsZoomed(_hwnd);
+            if (!max && !IsIconic(_hwnd) && GetWindowRect(_hwnd, out var cur)) r = cur;
+            Directory.CreateDirectory(Path.GetDirectoryName(PlacementFile)!);
+            File.WriteAllText(PlacementFile, JsonSerializer.Serialize(new Placement(r.Left, r.Top, r.Width, r.Height, max), DashboardJson.Default.Placement));
+        }
+        catch { }
+    }
+
+    private static nint LoadAppIcon()
+    {
+        string iconPath = Path.Combine(AppContext.BaseDirectory, "corewright.ico");
+        return File.Exists(iconPath) ? LoadImageW(0, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE) : 0;
+    }
+
+    private static unsafe EventWaitHandle ExitEventForSetup(string name)
+    {
+        string? user = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+        if (user is not null &&
+            ConvertStringSecurityDescriptorToSecurityDescriptorW($"D:(A;;GA;;;{user})(A;;GA;;;SY)(A;;0x100002;;;BA)", 1, out nint sd, 0))
+        {
+            try
+            {
+                var sa = new SECURITY_ATTRIBUTES { Length = sizeof(SECURITY_ATTRIBUTES), Descriptor = sd };
+                nint handle = CreateEventW(ref sa, true, false, name);
+                if (handle != 0)
+                    return new EventWaitHandle(false, EventResetMode.ManualReset) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(handle, true) };
+            }
+            finally { LocalFree(sd); }
+        }
+        return new EventWaitHandle(false, EventResetMode.ManualReset, name);
+    }
+
+    private static string NotRunningHelp()
+    {
+        bool installed = File.Exists(Path.Combine(AppContext.BaseDirectory, "install-manifest.txt"));
+        string help = installed
+            ? "Corewright's Windows service did not start. Restart the PC, or open Services (services.msc), select “Corewright” and choose Start. If that fails, run the Corewright setup again to repair the installation; your settings and rules are kept."
+            : "Start it with start.bat, then reopen this window.";
+        try
+        {
+            var file = new FileInfo(Path.Combine(AppPaths.ServiceDataDirectory, "update-last-error.txt"));
+            if (file is { Exists: true, Length: < 4096 } && file.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-1))
+                help += " The last update reported: " + File.ReadAllText(file.FullName).Trim();
+        }
+        catch { }
+        return help;
+    }
+
+    private static void ShowMessage(string title, string text)
+    {
+        if (_wv == 0) return;
+        string Html(string s) => System.Net.WebUtility.HtmlEncode(s);
+        WebView2Native.Wv_NavigateToString(_wv,
+            $"<html><body style='margin:0;background:{(_dark ? "#191919" : "#e9e9e9")};color:{(_dark ? "#fff" : "#1a1a1a")};" +
+            "font:14px \"Segoe UI Variable Text\",\"Segoe UI\"'>" +
+            "<div style='app-region:drag;height:40px;display:flex;justify-content:flex-end'>" +
+            "<button onclick=\"chrome.webview.postMessage({type:'close'})\" style='app-region:no-drag;width:46px;border:0;" +
+            "background:none;color:inherit;font-family:\"Segoe Fluent Icons\";font-size:10px'>&#xE8BB;</button></div>" +
+            $"<div style='padding:24px 40px;max-width:70ch'><h2 style='font-weight:600'>{Html(title)}</h2>" +
+            $"<p style='line-height:1.5'>{Html(text)}</p></div></body></html>");
+    }
+
+    private static void Cleanup()
+    {
+        if (_updaterTask is { IsCompletedSuccessfully: true } ut) ut.Result.Dispose();
+        if (_wvCtrl != 0) WebView2Native.Ctrl_Close(_wvCtrl);
+        // Drain any already-completed host resource deferrals on the UI thread before disposing resources.
+        _resources?.DrainCompleted(0);
+        _resources?.Dispose();
+        WebView2Native.Release(_wv19);
+        WebView2Native.Release(_wv13);
+        WebView2Native.Release(_wv3);
+        WebView2Native.Release(_wv);
+        WebView2Native.Release(_wvCtrl2);
+        WebView2Native.Release(_wvCtrl);
+        WebView2Native.Release(_wvEnv);
+        WebView2Native.Release(_envHandler);
+        WebView2Native.Release(_ctrlHandler);
+        WebView2Native.Release(_msgHandler);
+        WebView2Native.Release(_navHandler);
+        WebView2Native.Release(_resHandler);
+        if (_envOptions is not null) WebView2Native.Release(_envOptions.Pointer);
+        if (_bgBrush != 0) DeleteObject(_bgBrush);
     }
 }

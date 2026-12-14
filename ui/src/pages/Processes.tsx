@@ -11,7 +11,7 @@ import { usePoll } from '../hooks'
 import { quickId, quickRule, quickSubject, setQuick } from '../quick'
 import { isServiceHost, serviceHostLabel, serviceLines, serviceSearchText } from '../services'
 import { isAutopilot, ownerOf } from '../roles'
-import type { AppSettings, ExplainRule, ProcessRow, Rule, RuleSet, Topology } from '../types'
+import type { AppSettings, AppliedSlot, ExplainRule, ProcessRow, Rule, RuleSet, Topology } from '../types'
 import { COLUMN_GROUPS, COLUMNS, type ColumnDef } from './processColumns'
 
 type View = 'apps' | 'tree' | 'list'
@@ -24,7 +24,24 @@ interface Line {
   depth: number
   expandable: boolean
   expanded: boolean
+  applied: AppliedSlot[]
+  appliedBySlot?: Map<string, AppliedSlot>
 }
+
+function buildApplied(items: ProcessRow[]): { applied: AppliedSlot[]; appliedBySlot?: Map<string, AppliedSlot> } {
+  let applied: AppliedSlot[] | undefined
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i].applied
+    if (!a?.length) continue
+    if (!applied) applied = items.length === 1 ? a : [...a]
+    else for (let j = 0; j < a.length; j++) applied.push(a[j])
+  }
+  if (!applied?.length) return { applied: EMPTY_APPLIED }
+  const map = new Map<string, AppliedSlot>()
+  for (let i = 0; i < applied.length; i++) if (!map.has(applied[i].slot)) map.set(applied[i].slot, applied[i])
+  return { applied, appliedBySlot: map }
+}
+const EMPTY_APPLIED: AppliedSlot[] = []
 
 const WIDTHS_KEY = 'corewright.processColumns.widths'
 const VISIBLE_KEY = 'corewright.processColumns.visible'
@@ -63,9 +80,9 @@ export function Processes({ onCreateRule }: { onCreateRule: (r: Rule) => void })
   // Only ask the service for what visible columns need (handle reads cost CPU).
   const include = [...new Set(columns.map((c) => c.needs).filter(Boolean))].sort().join(',')
 
-  const procs = usePoll(() => api.processes(include), 1000)
-  const sys = usePoll(api.system, 2000)
-  const topo = usePoll(api.topology, 600_000)
+  const procs = usePoll(() => api.processes(include), 1000, true, `processes:${include}`)
+  const sys = usePoll(api.system, 2000, true, 'system')
+  const topo = usePoll(api.topology, 600_000, true, 'topology')
   const [search, setSearch] = useState('')
   const [view, setView] = useState<View>('apps')
   const [managedOnly, setManagedOnly] = useState(false)
@@ -101,14 +118,11 @@ export function Processes({ onCreateRule }: { onCreateRule: (r: Rule) => void })
       }
       return sort.desc ? -r : r
     }
-    const one = (p: ProcessRow, depth: number, expandable = false, expanded = false): Line => ({
-      key: `p${p.pid}`,
-      items: [p],
-      p,
-      depth,
-      expandable,
-      expanded,
-    })
+    const one = (p: ProcessRow, depth: number, expandable = false, expanded = false): Line => {
+      const items = [p]
+      const { applied, appliedBySlot } = buildApplied(items)
+      return { key: `p${p.pid}`, items, p, depth, expandable, expanded, applied, appliedBySlot }
+    }
 
     if (view === 'list') return shown.map((p) => one(p, 0)).sort(cmp)
 
@@ -121,9 +135,11 @@ export function Processes({ onCreateRule }: { onCreateRule: (r: Rule) => void })
         if (g) g.push(p)
         else groups.set(k, [p])
       }
-      const heads = [...groups.entries()].map(([k, ps]): Line =>
-        ps.length === 1 ? one(ps[0], 0) : { key: `g${k}`, items: ps, p: ps[0], depth: 0, expandable: true, expanded: toggled.has(k) },
-      )
+      const heads = [...groups.entries()].map(([k, ps]): Line => {
+        if (ps.length === 1) return one(ps[0], 0)
+        const { applied, appliedBySlot } = buildApplied(ps)
+        return { key: `g${k}`, items: ps, p: ps[0], depth: 0, expandable: true, expanded: toggled.has(k), applied, appliedBySlot }
+      })
       const out: Line[] = []
       for (const h of heads.sort(cmp)) {
         out.push(h)
@@ -344,21 +360,17 @@ export function Processes({ onCreateRule }: { onCreateRule: (r: Rule) => void })
                               {group ? groupLabel(p) : label(p)}
                               {group && <span className="pcount"> ({l.items.length})</span>}
                             </span>
-                            {(() => {
-                              const a = l.items.flatMap((x) => x.applied ?? [])
-                              if (!a.length) return null
-                              return (
-                                <span className={`managed role-${ownerOf(a[0].ruleId)}`} title={`Managed by ${[...new Set(a.map((x) => x.ruleName))].join(', ')}`}>
-                                  {'\uE9F5'}
-                                </span>
-                              )
-                            })()}
+                            {l.applied.length > 0 && (
+                              <span className={`managed role-${ownerOf(l.applied[0].ruleId)}`} title={`Managed by ${[...new Set(l.applied.map((x) => x.ruleName))].join(', ')}`}>
+                                {'\uE9F5'}
+                              </span>
+                            )}
                             {p.foreground && !group && <span className="tag">foreground</span>}
                           </div>
                         )
                       const raw = c.id === 'pid' && group ? undefined : cellValue(c, l)
                       const display = raw === 'mixed' ? 'Mixed' : c.format ? c.format(raw) : raw === undefined ? '' : String(raw)
-                      const managedSlot = c.slot ? l.items.flatMap((x) => x.applied ?? []).find((a) => a.slot === c.slot) : undefined
+                      const managedSlot = c.slot ? l.appliedBySlot?.get(c.slot) : undefined
                       const level = c.heat && typeof raw === 'number' ? c.heat(raw, s) : 0
                       // Defaults and zeros recede; real values and rule-set values stand out.
                       const quiet = !managedSlot && (raw === undefined || raw === '' || raw === 0 || (typeof raw === 'number' && parseFloat(display) === 0) || (c.defaultValue !== undefined && raw === c.defaultValue))

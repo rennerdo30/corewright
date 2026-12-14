@@ -26,13 +26,13 @@ export function Autopilot() {
   const [tab, setTab] = useState<'actions' | 'learned'>('actions')
   const timer = useRef<number | undefined>(undefined)
 
-  const status = usePoll(api.status, 2000)
-  const sys = usePoll(api.system, 2000)
-  const topo = usePoll(api.topology, 600_000)
-  const procs = usePoll(() => api.processes(), 3000)
-  const placements = usePoll(api.placements, 3000)
-  const actions = usePoll(api.autopilotActions, 3000, tab === 'actions')
-  const preview = usePoll(api.autopilotPreview, 5000, settings?.autopilot.mode === 'observe')
+  const status = usePoll(api.status, 2000, true, 'status')
+  const sys = usePoll(api.system, 2000, true, 'system')
+  const topo = usePoll(api.topology, 600_000, true, 'topology')
+  const procs = usePoll(() => api.processes(), 3000, true, 'processes:')
+  const placements = usePoll(api.placements, 3000, true, 'placements')
+  const actions = usePoll(api.autopilotActions, 3000, tab === 'actions', 'autopilotActions')
+  const preview = usePoll(api.autopilotPreview, 5000, settings?.autopilot.mode === 'observe', 'autopilotPreview')
 
   useEffect(() => {
     api.settings().then(setSettings)

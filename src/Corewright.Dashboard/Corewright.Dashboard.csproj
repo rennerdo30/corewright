@@ -1,22 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <StackTraceSupport>false</StackTraceSupport>
+    <EventSourceSupport>false</EventSourceSupport>
     <ApplicationIcon>..\..\assets\corewright.ico</ApplicationIcon>
-    <!-- The dashboard only lives while its window is open, so it does not need NativeAOT. -->
-    <!-- WinForms looks up the culture of the keyboard layout when the user switches it (WM_INPUTLANGCHANGE); in
-         invariant mode that throws for every layout but English ("Argument_CultureNotSupportedInInvariantMode, 1031"
-         on a German PC, 2026-11-02). Windows' own ICU is used, no extra files. Service and tray stay invariant. -->
-    <InvariantGlobalization>false</InvariantGlobalization>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <!-- Pin the native WebView2Loader.dll to the NuGet package version without pulling in WinForms/WPF managed wrappers. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" ExcludeAssets="all" GeneratePathProperty="true" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Corewright.Core\Corewright.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\assets\corewright.ico" Link="corewright.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_Web_WebView2)\runtimes\win-x64\native\WebView2Loader.dll" Link="WebView2Loader.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
