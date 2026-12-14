@@ -23,6 +23,8 @@ public sealed class EndpointInfo
 
     public static EndpointInfo? TryReadAny()
     {
+        if (Environment.GetEnvironmentVariable("COREWRIGHT_ENDPOINT_FILE") is { Length: > 0 } explicitFile)
+            return TryRead(explicitFile);
         foreach (var dir in CandidateDirectories())
         {
             var info = TryRead(Path.Combine(dir, FileName));
@@ -50,7 +52,9 @@ public static class AppPaths
     public const string AppFolder = "Corewright";
 
     public static string UserDataDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppFolder);
+        Environment.GetEnvironmentVariable("COREWRIGHT_USER_DATA_DIR") is { Length: > 0 } dir
+            ? dir
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppFolder);
 
     public static string ServiceDataDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), AppFolder);

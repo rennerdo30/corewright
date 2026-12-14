@@ -1,17 +1,18 @@
-import { useState } from 'react'
+import { Suspense, lazy, useState } from 'react'
 import { api } from './api'
 import { TitleBar } from './components/TitleBar'
 import { usePoll } from './hooks'
-import { Activity } from './pages/Activity'
-import { Autopilot } from './pages/Autopilot'
-import { Integrations } from './pages/Integrations'
 import { Overview } from './pages/Overview'
-import { Devices } from './pages/Devices'
-import { History } from './pages/History'
-import { Processes } from './pages/Processes'
-import { Rules } from './pages/Rules'
-import { Settings } from './pages/Settings'
 import type { Rule } from './types'
+
+const Activity = lazy(() => import('./pages/Activity').then((m) => ({ default: m.Activity })))
+const Autopilot = lazy(() => import('./pages/Autopilot').then((m) => ({ default: m.Autopilot })))
+const Devices = lazy(() => import('./pages/Devices').then((m) => ({ default: m.Devices })))
+const History = lazy(() => import('./pages/History').then((m) => ({ default: m.History })))
+const Integrations = lazy(() => import('./pages/Integrations').then((m) => ({ default: m.Integrations })))
+const Processes = lazy(() => import('./pages/Processes').then((m) => ({ default: m.Processes })))
+const Rules = lazy(() => import('./pages/Rules').then((m) => ({ default: m.Rules })))
+const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })))
 
 export type Page = 'overview' | 'devices' | 'autopilot' | 'processes' | 'rules' | 'activity' | 'history' | 'integrations' | 'settings'
 
@@ -61,7 +62,7 @@ export function App() {
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
   }
-  const status = usePoll(api.status, 3000)
+  const status = usePoll(api.status, 3000, true, 'status')
   const s = status.data
 
   const togglePause = async () => {
@@ -123,15 +124,17 @@ export function App() {
         {s && s.mode === 'console' && !s.elevated && (
           <div className="banner">Development mode: the service runs without admin rights and can only change your own processes.</div>
         )}
-        {page === 'overview' && <Overview onOpen={setPage} />}
-        {page === 'devices' && <Devices />}
-        {page === 'autopilot' && <Autopilot />}
-        {page === 'processes' && <Processes onCreateRule={createRuleFor} />}
-        {page === 'rules' && <Rules draft={draftRule} onDraftConsumed={() => setDraftRule(undefined)} />}
-        {page === 'activity' && <Activity />}
-        {page === 'history' && <History />}
-        {page === 'integrations' && <Integrations />}
-        {page === 'settings' && <Settings />}
+        <Suspense fallback={<div className="empty">Loading…</div>}>
+          {page === 'overview' && <Overview onOpen={setPage} />}
+          {page === 'devices' && <Devices />}
+          {page === 'autopilot' && <Autopilot />}
+          {page === 'processes' && <Processes onCreateRule={createRuleFor} />}
+          {page === 'rules' && <Rules draft={draftRule} onDraftConsumed={() => setDraftRule(undefined)} />}
+          {page === 'activity' && <Activity />}
+          {page === 'history' && <History />}
+          {page === 'integrations' && <Integrations />}
+          {page === 'settings' && <Settings />}
+        </Suspense>
       </main>
       </div>
     </div>

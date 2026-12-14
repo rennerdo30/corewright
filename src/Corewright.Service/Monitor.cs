@@ -31,6 +31,8 @@ internal sealed class Monitor : BackgroundService
     private readonly EvalContext _ctx = new();
     private readonly Dictionary<string, string> _facts = new(StringComparer.OrdinalIgnoreCase);
     private long _lastClientMs;
+    private bool _needsIdleTrim;
+    private long _idleSinceMs;
     private int _reportedForegroundPid;
     private long _reportedForegroundMs;
     private ProcessKey? _reporter, _foregroundKey;
@@ -309,22 +311,34 @@ internal sealed class Monitor : BackgroundService
         finally { Native.CloseHandle(h); }
     }
 
-    public (long[] Time, float[] Cpu, float[] Mem, float[] Io, float[] Gpu, float[] NetRx, float[] NetTx, float[] Resp) History()
+    public (long[] Time, float[] Cpu, float[] Mem, float[] Io, float[] Gpu, float[] NetRx, float[] NetTx, float[] Resp) History(long? since = null)
     {
         lock (Sync)
         {
-            var t = new long[_hCount];
-            var c = new float[_hCount];
-            var m = new float[_hCount];
-            var io = new float[_hCount];
-            var gpu = new float[_hCount];
-            var rx = new float[_hCount];
-            var tx = new float[_hCount];
-            var resp = new float[_hCount];
+            if (_hCount == 0)
+                return ([], [], [], [], [], [], [], []);
             int start = (_hNext - _hCount + HistoryCapacity) % HistoryCapacity;
-            for (int i = 0; i < _hCount; i++)
+            int skip = 0;
+            if (since is long cutoff)
             {
-                int j = (start + i) % HistoryCapacity;
+                // Ring timestamps are monotonic; skip points already seen by the client.
+                while (skip < _hCount && _hTime[(start + skip) % HistoryCapacity] <= cutoff)
+                    skip++;
+            }
+            int count = _hCount - skip;
+            if (count <= 0)
+                return ([], [], [], [], [], [], [], []);
+            var t = new long[count];
+            var c = new float[count];
+            var m = new float[count];
+            var io = new float[count];
+            var gpu = new float[count];
+            var rx = new float[count];
+            var tx = new float[count];
+            var resp = new float[count];
+            for (int i = 0; i < count; i++)
+            {
+                int j = (start + skip + i) % HistoryCapacity;
                 t[i] = _hTime[j];
                 c[i] = _hCpu[j];
                 m[i] = _hMem[j];
@@ -512,11 +526,28 @@ internal sealed class Monitor : BackgroundService
             Engine.Evaluate(_sampler.Processes, _ctx);
 
             // Cheap system counters always; the costly ones (GPU counters, per-thread load) only while someone watches.
-            Devices.BeginSample(IsClientActive);
-            _network.Sample(Devices, IsClientActive);
-            if (!IsClientActive)
+            bool clientActive = IsClientActive;
+            Devices.BeginSample(clientActive);
+            _network.Sample(Devices, clientActive);
+            bool runIdleTrim = false;
+            if (clientActive)
+            {
+                _needsIdleTrim = true;
+                _idleSinceMs = 0;
+            }
+            else
             {
                 Details.DropIfIdle();
+                if (_needsIdleTrim)
+                {
+                    if (_idleSinceMs == 0) _idleSinceMs = _ctx.NowMs;
+                    else if (_ctx.NowMs - _idleSinceMs >= 65_000)
+                    {
+                        _needsIdleTrim = false;
+                        _idleSinceMs = 0;
+                        runIdleTrim = true;
+                    }
+                }
             }
 
             Devices.Sample(_ctx.NowMs);
@@ -530,6 +561,18 @@ internal sealed class Monitor : BackgroundService
             _hResp[_hNext] = _responsiveness.Score;
             _hNext = (_hNext + 1) % HistoryCapacity;
             if (_hCount < HistoryCapacity) _hCount++;
+
+            if (runIdleTrim)
+            {
+                // One-shot trim after a client session ends and 60s device handles have closed: returns
+                // Kestrel/JSON/PDH transient pages to Windows so idle private working set stays within budget.
+                _ = Task.Run(static () =>
+                {
+                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    Native.SetProcessWorkingSetSizeEx(Native.GetCurrentProcess(), unchecked((nuint)(-1)), unchecked((nuint)(-1)), 0);
+                });
+            }
         }
     }
 

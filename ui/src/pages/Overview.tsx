@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import type { Page } from '../App'
-import { Spark, niceCeil } from '../components/Chart'
+import { Spark, niceCeil } from '../components/Spark'
 import { DieMap } from '../components/DieMap'
 import { PageHeader, plural } from '../components/PageHeader'
 import { bytes, percent } from '../format'
 import { useDescriptions } from '../host'
 import { usePoll } from '../hooks'
 import type { Device, Responsiveness as ResponsivenessInfo } from '../types'
-import { deviceLabel, deviceSeries, display, openDeviceSection } from './Devices'
+import { deviceLabel, deviceSeries, display, openDeviceSection } from '../deviceUtils'
 
 const rate = (n: number) => (n < 1024 ? `${Math.round(n)} B/s` : `${bytes(n)}/s`)
 const bits = (n: number) => {
@@ -20,9 +20,17 @@ export function Overview({ onOpen }: { onOpen: (p: Page) => void }) {
   const [selection, setSelection] = useState<Record<string, string>>(() => {
     try { return JSON.parse(localStorage.getItem('corewright.devices') ?? '{}') ?? {} } catch { return {} }
   })
-  const devices = usePoll(() => api.devices(Object.values(selection).filter(id => id !== 'all').join(',')), 1000)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => devices.reload(), [selection])
+  const historyQuery = Object.values(selection).filter((id) => id !== 'all').join(',')
+  const devices = usePoll(() => api.devices(historyQuery), 1000, true, `devices:${historyQuery}`)
+  const didMount = useRef(false)
+  useEffect(() => {
+    if (!didMount.current) {
+      didMount.current = true
+      return
+    }
+    devices.reload()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyQuery])
   const choose = (kind: string, id: string) => {
     const next = { ...selection, [kind]: id }; setSelection(next)
     localStorage.setItem('corewright.devices', JSON.stringify(next))
@@ -44,14 +52,21 @@ export function Overview({ onOpen }: { onOpen: (p: Page) => void }) {
       </select>
     )
   }
-  const sys = usePoll(api.system, 1000)
-  const procs = usePoll(api.processes, 2000)
-  const topo = usePoll(api.topology, 600_000)
+  const sys = usePoll(api.system, 1000, true, 'system')
+  const procs = usePoll(api.processes, 2000, true, 'processes:')
+  const topo = usePoll(api.topology, 600_000, true, 'topology')
   const s = sys.data
-  const descriptions = useDescriptions((procs.data ?? []).map((p) => p.path))
 
   const top = useMemo(() => (procs.data ?? []).filter((p) => p.pid !== 0).sort((a, b) => b.cpu - a.cpu).slice(0, 8), [procs.data])
   const managed = useMemo(() => (procs.data ?? []).filter((p) => p.applied?.length).length, [procs.data])
+  // Only request file descriptions for the 8 visible rows, never all ~300 processes.
+  const descriptions = useDescriptions(top.map((p) => p.path))
+
+  useEffect(() => {
+    if (!s || !window.__COREWRIGHT__?.perf) return
+    window.chrome?.webview?.postMessage({ type: 'perf', mark: 'overview_data' })
+    requestAnimationFrame(() => requestAnimationFrame(() => window.chrome?.webview?.postMessage({ type: 'perf', mark: 'overview_painted' })))
+  }, [Boolean(s)])
 
   if (sys.error) return <div className="empty">{sys.error}</div>
   if (!s) return <div className="empty">Loading…</div>

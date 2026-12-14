@@ -12,7 +12,10 @@ export interface WindowState {
 
 /** Window state pushed by the host (maximized for the restore glyph, active to dim the title like Windows does). */
 export function useWindowState(): WindowState {
-  const [state, setState] = useState<WindowState>({ maximized: false, active: true })
+  const [state, setState] = useState<WindowState>(() => ({
+    maximized: !!window.__COREWRIGHT__?.window?.maximized,
+    active: window.__COREWRIGHT__?.window?.active !== false,
+  }))
   useEffect(() => {
     const wv = window.chrome?.webview
     if (!wv) return
@@ -32,28 +35,55 @@ export const iconUrl = (path?: string) =>
 const descriptions = new Map<string, string>()
 const pending = new Set<string>()
 
-/** File descriptions ("Google Chrome") for exe paths, fetched once per path from the host and cached for the session. */
+// Seed from the native host's parallel boot prefetch so the initial Overview render already has friendly app names.
+const bootDesc = window.__COREWRIGHT__?.initial?.descriptions
+if (bootDesc) {
+  for (const [k, v] of Object.entries(bootDesc)) descriptions.set(k, v)
+}
+
+/**
+ * File descriptions ("Google Chrome") for exe paths, fetched in a single batched background request
+ * from the host and cached for the session (plus persisted on disk by the host).
+ */
 export function useDescriptions(paths: (string | undefined)[]): Map<string, string> {
   const [, bump] = useState(0)
+  let missing: string[] | undefined
+  if (isHost) {
+    for (let i = 0; i < paths.length; i++) {
+      const p = paths[i]
+      if (!p || descriptions.has(p) || pending.has(p)) continue
+      if (!missing) missing = []
+      if (!missing.includes(p)) {
+        missing.push(p)
+        if (missing.length >= 40) break
+      }
+    }
+  }
+  const missingKey = missing ? missing.join('\n') : ''
+
   useEffect(() => {
-    if (!isHost) return
-    const missing = [...new Set(paths.filter((p): p is string => !!p && !descriptions.has(p) && !pending.has(p)))].slice(0, 40)
-    if (missing.length === 0) return
+    if (!isHost || !missingKey) return
+    const batch = missingKey.split('\n').filter((p) => p && !descriptions.has(p) && !pending.has(p))
+    if (batch.length === 0) return
     let alive = true
-    for (const p of missing) pending.add(p)
-    Promise.all(
-      missing.map((p) =>
-        fetch(`https://corewright.host/describe?path=${encodeURIComponent(p)}`)
-          .then((r) => (r.ok ? r.json() : { description: '' }))
-          .then((j: { description?: string }) => descriptions.set(p, j.description ?? ''))
-          .catch(() => descriptions.set(p, ''))
-          .finally(() => pending.delete(p)),
-      ),
-    ).then(() => alive && bump((n) => n + 1))
+    for (const p of batch) pending.add(p)
+    const qs = batch.map((p) => `p=${encodeURIComponent(p)}`).join('&')
+    fetch(`https://corewright.host/describe-batch?${qs}`)
+      .then((r) => (r.ok ? r.json() : {}))
+      .then((map: Record<string, string>) => {
+        for (const p of batch) descriptions.set(p, map[p] ?? '')
+      })
+      .catch(() => {
+        for (const p of batch) descriptions.set(p, '')
+      })
+      .finally(() => {
+        for (const p of batch) pending.delete(p)
+        if (alive) bump((n) => n + 1)
+      })
     return () => {
       alive = false
     }
-  })
+  }, [missingKey])
   return descriptions
 }
 

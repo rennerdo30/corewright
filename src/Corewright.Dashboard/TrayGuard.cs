@@ -20,7 +20,6 @@ internal static partial class TrayGuard
         string exe = Path.Combine(AppContext.BaseDirectory, "Corewright.Tray.exe");
         if (!File.Exists(exe))
         {
-            // Development build: src/Corewright.Dashboard/bin/<cfg>/<tfm>/ → src/Corewright.Tray/bin/<cfg>/<tfm>/
             var dir = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
             if (dir.Parent?.Parent?.Parent?.Parent is { } src)
                 exe = Path.Combine(src.FullName, "Corewright.Tray", "bin", dir.Parent!.Name, dir.Name, "Corewright.Tray.exe");
@@ -29,7 +28,6 @@ internal static partial class TrayGuard
         try
         {
             using var p = Process.Start(new ProcessStartInfo(exe, "--background") { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! });
-            // Give the tray a moment to take its mutex, so Watch sees it.
             for (int i = 0; i < 40; i++)
             {
                 if (Mutex.TryOpenExisting(TrayMutex, out var started)) { started.Dispose(); break; }
@@ -40,26 +38,26 @@ internal static partial class TrayGuard
     }
 
     /// <summary>Waits for the tray to go away and restarts it while the window stays open.</summary>
-    public static void Watch(Form window)
+    public static void Watch(Func<bool> isClosed)
     {
         var thread = new Thread(() =>
         {
-            while (!window.IsDisposed)
+            Ensure();
+            while (!isClosed())
             {
                 if (!Mutex.TryOpenExisting(TrayMutex, out var mutex))
                 {
                     Ensure();
-                    if (!Mutex.TryOpenExisting(TrayMutex, out mutex)) return; // tray missing from this install: nothing to watch
+                    if (!Mutex.TryOpenExisting(TrayMutex, out mutex)) return;
                 }
                 using (mutex)
                 {
                     try { mutex.WaitOne(); }
-                    catch (AbandonedMutexException) { } // the tray crashed
-                    mutex.ReleaseMutex();
+                    catch (AbandonedMutexException) { }
+                    try { mutex.ReleaseMutex(); } catch { }
                 }
-                // A tray that exits on purpose closes the window first; give that a moment before restarting.
                 Thread.Sleep(1500);
-                if (window.IsDisposed || window.Disposing) return;
+                if (isClosed()) return;
             }
         }) { IsBackground = true, Name = "Corewright tray guard" };
         thread.Start();

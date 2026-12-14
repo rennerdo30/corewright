@@ -2,7 +2,23 @@ import type { UsageInfo, ApiCall, MemoryModule, RuleHit, AppSettings, Background
 
 declare global {
   interface Window {
-    __COREWRIGHT__?: { token?: string; accent?: string[]; host?: string; scheme?: string }
+    __COREWRIGHT__?: {
+      token?: string
+      accent?: string[]
+      host?: string
+      scheme?: string
+      perf?: boolean
+      window?: { maximized?: boolean; active?: boolean }
+      initial?: {
+        at?: number
+        status?: Status
+        system?: SystemInfo
+        topology?: Topology
+        devices?: DevicesInfo
+        processes?: ProcessRow[]
+        descriptions?: Record<string, string>
+      }
+    }
     chrome?: {
       webview?: {
         postMessage: (message: unknown) => void
@@ -42,9 +58,40 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T
 }
 
+const HISTORY_CAP = 300
+let lastSystem: SystemInfo | undefined = window.__COREWRIGHT__?.initial?.system
+
+function appendCapped<T>(prev: T[] | undefined, next: T[] | undefined): T[] {
+  if (!prev?.length) return next ?? []
+  if (!next?.length) return prev
+  const merged = prev.concat(next)
+  return merged.length > HISTORY_CAP ? merged.slice(merged.length - HISTORY_CAP) : merged
+}
+
+async function fetchSystem(): Promise<SystemInfo> {
+  const since = lastSystem?.historyTime.length ? lastSystem.historyTime[lastSystem.historyTime.length - 1] : undefined
+  const data = await request<SystemInfo>('GET', since ? `/system?since=${since}` : '/system')
+  if (since && lastSystem && data.historyTime.length < HISTORY_CAP) {
+    // Delta response: merge only the new history points into our rolling 300-point window.
+    if (data.historyTime.length === 0 || data.historyTime[0] > since) {
+      data.historyTime = appendCapped(lastSystem.historyTime, data.historyTime)
+      data.historyCpu = appendCapped(lastSystem.historyCpu, data.historyCpu)
+      data.historyMemory = appendCapped(lastSystem.historyMemory, data.historyMemory)
+      data.historyIo = appendCapped(lastSystem.historyIo, data.historyIo)
+      data.historyGpu = appendCapped(lastSystem.historyGpu, data.historyGpu)
+      data.historyNetReceive = appendCapped(lastSystem.historyNetReceive, data.historyNetReceive)
+      data.historyNetSend = appendCapped(lastSystem.historyNetSend, data.historyNetSend)
+      if (lastSystem.historyResponsiveness || data.historyResponsiveness)
+        data.historyResponsiveness = appendCapped(lastSystem.historyResponsiveness, data.historyResponsiveness)
+    }
+  }
+  lastSystem = data
+  return data
+}
+
 export const api = {
   status: () => request<Status>('GET', '/status'),
-  system: () => request<SystemInfo>('GET', '/system'),
+  system: fetchSystem,
   devices: (history = '', includeHidden = false) => request<DevicesInfo>('GET', `/devices?history=${encodeURIComponent(history)}&includeHidden=${includeHidden}`),
   processes: (include?: string) => request<ProcessRow[]>('GET', `/processes${include ? `?include=${include}` : ''}`),
   topology: () => request<Topology>('GET', '/topology'),

@@ -35,6 +35,8 @@ internal sealed unsafe class ProcessDetailsCache
     private const long RefreshMs = 3000;
     private const long IdleDropMs = 30_000;
     private readonly Dictionary<ProcessKey, ProcessDetail> _map = [];
+    private readonly HashSet<ProcessKey> _alive = [];
+    private readonly List<ProcessKey> _stale = [];
     private readonly Lock _lock = new();
     private long _lastUse;
 
@@ -44,10 +46,14 @@ internal sealed unsafe class ProcessDetailsCache
         lock (_lock)
         {
             _lastUse = now;
-            var alive = new HashSet<ProcessKey>(keys);
-            foreach (var k in _map.Keys.Where(k => !alive.Contains(k)).ToList()) _map.Remove(k);
-            foreach (var k in keys)
-                if (!_map.ContainsKey(k)) _map[k] = new ProcessDetail();
+            _alive.Clear();
+            _stale.Clear();
+            for (int i = 0; i < keys.Count; i++) _alive.Add(keys[i]);
+            foreach (var k in _map.Keys)
+                if (!_alive.Contains(k)) _stale.Add(k);
+            for (int i = 0; i < _stale.Count; i++) _map.Remove(_stale[i]);
+            for (int i = 0; i < keys.Count; i++)
+                if (!_map.ContainsKey(keys[i])) _map[keys[i]] = new ProcessDetail();
         }
 
         foreach (var key in keys)
@@ -106,7 +112,15 @@ internal sealed unsafe class ProcessDetailsCache
     public void DropIfIdle()
     {
         lock (_lock)
-            if (_map.Count > 0 && Environment.TickCount64 - _lastUse > IdleDropMs) _map.Clear();
+            if (_map.Count > 0 && Environment.TickCount64 - _lastUse > IdleDropMs)
+            {
+                _map.Clear();
+                _map.TrimExcess();
+                _alive.Clear();
+                _alive.TrimExcess();
+                _stale.Clear();
+                _stale.TrimExcess();
+            }
     }
 
     private static void Read(ProcessKey key, ProcessDetail d, bool settings, bool gui, bool identity, bool cmd, long now)

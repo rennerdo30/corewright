@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import type { Topology } from '../types'
 
 export type Role = 'game' | 'build' | 'background' | 'balance'
@@ -40,15 +41,48 @@ export function DieMap({
   legend?: boolean
 }) {
   const usage = (lp: number) => load[lp] ?? 0
-  // Tokens without cores (only priorities changed) run anywhere; drawn once in a strip, not on every core.
-  // Same program and role (four cl.exe) become one chip with a count.
-  const anywhere = [...tokens.filter((t) => t.lps.length === 0).reduce((m, t) => {
-    const k = `${t.role}:${t.label.toLowerCase()}`
-    const g = m.get(k)
-    if (g) { g.count++; g.title += `
-${t.title}` } else m.set(k, { ...t, count: 1 })
-    return m
-  }, new Map<string, Token & { count: number }>()).values()]
+  // Pre-index tokens by logical processor and build the "any core" strip once per tokens change.
+  const { anywhere, tokensByCore } = useMemo(() => {
+    const anyMap = new Map<string, Token & { count: number }>()
+    const byLp = new Map<number, Token[]>()
+    for (const t of tokens) {
+      if (t.lps.length === 0) {
+        const k = `${t.role}:${t.label.toLowerCase()}`
+        const g = anyMap.get(k)
+        if (g) {
+          g.count++
+          g.title += `\n${t.title}`
+        } else anyMap.set(k, { ...t, count: 1 })
+      } else {
+        for (const lp of t.lps) {
+          let arr = byLp.get(lp)
+          if (!arr) {
+            arr = []
+            byLp.set(lp, arr)
+          }
+          arr.push(t)
+        }
+      }
+    }
+    const byCore = new Map<number, Token[]>()
+    if (byLp.size > 0) {
+      for (const c of topo.ccds) {
+        for (const k of c.cores) {
+          let list: Token[] | undefined
+          for (const lp of k.threads) {
+            const arr = byLp.get(lp)
+            if (!arr) continue
+            for (const t of arr) {
+              if (!list) list = [t]
+              else if (!list.includes(t)) list.push(t)
+            }
+          }
+          if (list) byCore.set(k.id, list)
+        }
+      }
+    }
+    return { anywhere: [...anyMap.values()], tokensByCore: byCore }
+  }, [tokens, topo])
   return (
     <div className="die">
       <div className="die-chiplets">
@@ -68,7 +102,7 @@ ${t.title}` } else m.set(k, { ...t, count: 1 })
               </header>
               <div className="core-grid">
                 {c.cores.map((k) => {
-                  const here = tokens.filter((t) => t.lps.some((lp) => k.threads.includes(lp)))
+                  const here = tokensByCore.get(k.id) ?? []
                   const kept = keptFree?.has(k.id)
                   const iso = k.threads.map((lp) => isolated?.get(lp)).find(Boolean)
                   const win = k.threads.some((lp) => windowsCore?.has(lp))

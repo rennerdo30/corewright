@@ -144,9 +144,9 @@ internal static class Api
                     Responsiveness(m)));
         });
 
-        api.MapGet("/system", () =>
+        api.MapGet("/system", (long? since) =>
         {
-            var (t, c, mem, io, gpu, rx, tx, resp) = m.History();
+            var (t, c, mem, io, gpu, rx, tx, resp) = m.History(since);
             var topo = m.Topology;
             lock (m.Sync)
                 return TypedResults.Ok(new SystemDto(m.Sampler.SystemCpuPercent, m.Sampler.MemoryTotal, m.Sampler.MemoryUsed,
@@ -175,29 +175,44 @@ internal static class Api
         // include = comma list of: ext (sampler details), gpu, net, settings, identity, cmdline, gui.
         api.MapGet("/processes", (string? include) =>
         {
-            var inc = (include ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool incExt = false, incGpu = false, net = false, anyInc = false;
             var groups = DetailGroups.None;
-            bool net = inc.Contains("net");
+            if (!string.IsNullOrEmpty(include))
+            {
+                var span = include.AsSpan();
+                foreach (var range in span.Split(','))
+                {
+                    var item = span[range].Trim();
+                    if (item.IsEmpty) continue;
+                    anyInc = true;
+                    if (item.Equals("ext", StringComparison.OrdinalIgnoreCase)) incExt = true;
+                    else if (item.Equals("gpu", StringComparison.OrdinalIgnoreCase)) incGpu = true;
+                    else if (item.Equals("net", StringComparison.OrdinalIgnoreCase)) net = true;
+                    else if (item.Equals("settings", StringComparison.OrdinalIgnoreCase)) groups |= DetailGroups.Settings;
+                    else if (item.Equals("identity", StringComparison.OrdinalIgnoreCase)) groups |= DetailGroups.Identity;
+                    else if (item.Equals("cmdline", StringComparison.OrdinalIgnoreCase)) groups |= DetailGroups.CommandLine;
+                    else if (item.Equals("gui", StringComparison.OrdinalIgnoreCase)) groups |= DetailGroups.Gui;
+                }
+            }
             if (net) m.TouchNetwork();
-            if (inc.Contains("settings")) groups |= DetailGroups.Settings;
-            if (inc.Contains("identity")) groups |= DetailGroups.Identity;
-            if (inc.Contains("cmdline")) groups |= DetailGroups.CommandLine;
-            if (inc.Contains("gui")) groups |= DetailGroups.Gui;
             if (groups != DetailGroups.None)
             {
                 // Handle reads happen outside the engine lock so the tick is never delayed by a client.
                 ProcessKey[] keys;
-                lock (m.Sync) keys = [.. m.Sampler.Processes.Select(p => p.Key)];
+                lock (m.Sync)
+                {
+                    var list = m.Sampler.Processes;
+                    keys = new ProcessKey[list.Count];
+                    for (int i = 0; i < list.Count; i++) keys[i] = list[i].Key;
+                }
                 m.Details.Refresh(keys, groups);
             }
-            bool ext = inc.Count > 0;
             lock (m.Sync)
             {
                 var list = m.Sampler.Processes;
                 var result = new ProcessDto[list.Count];
                 for (int i = 0; i < list.Count; i++)
-                    result[i] = ToDto(m, list[i], ext, inc.Contains("ext"), inc.Contains("gpu"), groups, net);
+                    result[i] = ToDto(m, list[i], anyInc, incExt, incGpu, groups, net);
                 return TypedResults.Ok(result);
             }
         });
@@ -499,10 +514,19 @@ internal static class Api
 
         if (isApi)
         {
-            string auth = ctx.Request.Headers.Authorization.ToString();
+            string? auth = ctx.Request.Headers.Authorization;
             const string prefix = "Bearer ";
-            bool ok = auth.StartsWith(prefix, StringComparison.Ordinal) &&
-                      CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(auth[prefix.Length..]), token);
+            bool ok = false;
+            if (auth is not null && auth.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                var provided = auth.AsSpan(prefix.Length);
+                if (provided.Length <= 128)
+                {
+                    Span<byte> buf = stackalloc byte[256];
+                    int written = Encoding.UTF8.GetBytes(provided, buf);
+                    ok = CryptographicOperations.FixedTimeEquals(buf[..written], token);
+                }
+            }
             if (!ok)
             {
                 ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;

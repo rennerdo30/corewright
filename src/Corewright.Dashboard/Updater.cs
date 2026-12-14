@@ -9,33 +9,8 @@ using Microsoft.Win32;
 
 namespace Corewright.Dashboard;
 
-internal sealed partial class MainForm
-{
-    private DashboardUpdater? _updater;
-    protected override void OnShown(EventArgs e)
-    {
-        base.OnShown(e);
-        // Also check when the service is offline and the fallback page is shown.
-        _ = OnUpdateMessageAsync("update-check", automatic: true);
-    }
-
-    private async Task OnUpdateMessageAsync(string action, bool automatic, string? channel = null)
-    {
-        if (_updater is null)
-        {
-            _updater = new DashboardUpdater(state =>
-            {
-                if (!IsDisposed && _web.CoreWebView2 is { } core)
-                    core.PostWebMessageAsJson(JsonSerializer.Serialize(state));
-            });
-            FormClosed += (_, _) => _updater.Dispose();
-        }
-        await _updater.HandleAsync(action, automatic, channel);
-    }
-}
-
 /// <summary>Only lives with the dashboard. No timers, service work, credentials or background polling.</summary>
-internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) : IDisposable
+internal sealed partial class DashboardUpdater(Action<DashboardUpdater.Status> changed) : IDisposable
 {
     private const string Repo = "https://github.com/rennerdo30/corewright";
     private const string Downloads = Repo + "/releases/download/";
@@ -52,15 +27,11 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.0.0";
 
     internal sealed record Release(string Version, string Url, string SetupUrl, string SumsUrl);
-    private sealed record Cache(DateTimeOffset? CheckedAt, Release? Release, string Message);
+    internal sealed record Cache(DateTimeOffset? CheckedAt, Release? Release, string Message);
     // Camel-case names are the WebView message contract, independent of service JSON settings.
     internal sealed record Status(string type, string currentVersion, string? latestVersion, DateTimeOffset? lastChecked,
         bool available, bool canInstall, bool busy, string phase, string message, string releaseUrl, string channel);
 
-    /// <summary>
-    /// "stable" or "beta" (owner, 2026-11-02). Until the user picks one, the channel follows the installed version:
-    /// a beta setup updates to newer betas, a stable setup only to stable releases.
-    /// </summary>
     private static string ReadChannel()
     {
         try
@@ -79,8 +50,7 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
         if (channel is not ("stable" or "beta") || channel == _channel) return;
         _channel = channel;
         Directory.CreateDirectory(AppPaths.UserDataDirectory);
-        File.WriteAllText(ChannelPath, JsonSerializer.Serialize(new Dictionary<string, string> { ["channel"] = channel }));
-        // A release found on the other channel must not be offered any more.
+        File.WriteAllText(ChannelPath, JsonSerializer.Serialize(new ChannelFile(channel), DashboardJson.Default.ChannelFile));
         _cache = _cache with { CheckedAt = null, Release = null, Message = "" };
         SaveCache();
     }
@@ -90,7 +60,7 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
         try
         {
             if (new FileInfo(CachePath) is { Exists: true, Length: <= 65536 })
-                return JsonSerializer.Deserialize<Cache>(File.ReadAllText(CachePath)) ?? new(null, null, "");
+                return JsonSerializer.Deserialize(File.ReadAllText(CachePath), DashboardJson.Default.Cache) ?? new(null, null, "");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
         return new(null, null, "");
@@ -100,7 +70,7 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
     {
         Directory.CreateDirectory(AppPaths.UserDataDirectory);
         string temporary = CachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(_cache));
+        File.WriteAllText(temporary, JsonSerializer.Serialize(_cache, DashboardJson.Default.Cache));
         File.Move(temporary, CachePath, overwrite: true);
     }
 
@@ -108,11 +78,11 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
     {
         try
         {
-        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var key = machine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Corewright");
-        return key?.GetValue("InstallLocation") is string location &&
-            string.Equals(Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar),
-                Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var key = machine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Corewright");
+            return key?.GetValue("InstallLocation") is string location &&
+                string.Equals(Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException) { return false; }
     }
@@ -171,21 +141,22 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
     private async Task CheckAsync()
     {
         Progress("checking", "Checking GitHub Releases…");
-        // Persist the attempt first: network failures also respect the automatic daily limit.
         _cache = _cache with { CheckedAt = DateTimeOffset.UtcNow, Release = null, Message = "The last check did not complete. Choose Check now to retry." };
         SaveCache();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var release = await FetchReleaseAsync(_channel == "beta", timeout.Token);
-        _cache = _cache with { Release = release, Message = release is null ? "No published release is available yet." :
+        _cache = _cache with
+        {
+            Release = release,
+            Message = release is null ? "No published release is available yet." :
             SemVersion.TryParse(release.Version, out var latest) && SemVersion.TryParse(CurrentVersion, out var current) && latest.CompareTo(current) > 0
-                ? "An update is available." : "You’re up to date." };
+                ? "An update is available." : "You’re up to date."
+        };
         SaveCache();
         Progress("idle", _cache.Message);
     }
 
-    // Kept separate so a unit-free metadata smoke can call the real API without
-    // opening a window, touching the user's cache, or downloading executables.
     internal static async Task<Release?> FetchReleaseAsync(bool beta, CancellationToken token)
     {
         using var client = Client();
@@ -195,7 +166,6 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
         byte[] body = await ReadBoundedAsync(response, 4 * 1024 * 1024, token);
         if (!beta) return ParseRelease(body, allowPrerelease: false);
 
-        // Beta channel: the highest published version, beta or stable (a stable 0.1.0 is newer than 0.1.0-beta.3).
         using var document = JsonDocument.Parse(body);
         Release? best = null;
         SemVersion? bestVersion = null;
@@ -228,11 +198,19 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
         if (!ValidReleaseUrl(url)) throw new InvalidDataException("The release link is outside Corewright’s repository.");
         string asset(string name)
         {
-            var matches = root.GetProperty("assets").EnumerateArray().Where(a => a.GetProperty("name").GetString() == name).ToArray();
-            if (matches.Length != 1) throw new InvalidDataException($"The release must contain exactly one {name} asset.");
-            string value = matches[0].GetProperty("browser_download_url").GetString() ?? "";
-            ValidateAssetUrl(value);
-            return value;
+            string? match = null;
+            int count = 0;
+            foreach (var a in root.GetProperty("assets").EnumerateArray())
+            {
+                if (a.GetProperty("name").GetString() == name)
+                {
+                    match = a.GetProperty("browser_download_url").GetString();
+                    count++;
+                }
+            }
+            if (count != 1 || match is null) throw new InvalidDataException($"The release must contain exactly one {name} asset.");
+            ValidateAssetUrl(match);
+            return match;
         }
         return new(version, url, asset($"Corewright-{version}-setup.exe"), asset("SHA256SUMS.txt"));
     }
@@ -272,23 +250,18 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
             throw new InvalidDataException("No newer version is available.");
         ValidateAssetUrl(release.SetupUrl);
         ValidateAssetUrl(release.SumsUrl);
-        // Only trusted, installed code is elevated: Corewright.Updater.exe next to this window in the admin-only
-        // install folder (Installed() checked that). It takes nothing from us but the version; it downloads and
-        // verifies the release itself. The admin prompt names Corewright, not PowerShell (owner, 2026-11-02).
         string updater = Path.Combine(AppContext.BaseDirectory, "Corewright.Updater.exe");
         if (!File.Exists(updater)) throw new IOException("Corewright Updater is missing from this installation. Download the setup from GitHub.");
         var started = DateTimeOffset.UtcNow;
         Progress("installing", "Approve the Windows administrator prompt from Corewright Updater. It downloads, verifies and installs the update, then reopens Corewright.");
         using var process = await Task.Run(() => Process.Start(new ProcessStartInfo(updater, $"--version {release.Version}")
-            { UseShellExecute = true, Verb = "runas" }), _closed.Token)
+        { UseShellExecute = true, Verb = "runas" }), _closed.Token)
             ?? throw new IOException("Windows could not start Corewright Updater.");
-        Debug.WriteLine($"Corewright Updater started: PID {process.Id}");
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
         wait.CancelAfter(TimeSpan.FromMinutes(15));
         await process.WaitForExitAsync(wait.Token);
         if (process.ExitCode != 0)
         {
-            // The elevated helper leaves its reason (and setup's last log line) next to Corewright's data.
             string? reason = null;
             try
             {
@@ -306,11 +279,14 @@ internal sealed class DashboardUpdater(Action<DashboardUpdater.Status> changed) 
 
     public void Dispose() { _closed.Cancel(); }
 
+    [GeneratedRegex(@"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")]
+    private static partial Regex SemVerRegex();
+
     internal sealed record SemVersion(string[] Numbers, string[] Pre) : IComparable<SemVersion>
     {
         internal static bool TryParse(string value, out SemVersion version)
         {
-            var match = Regex.Match(value, @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$");
+            var match = SemVerRegex().Match(value);
             string[] pre = match.Groups[4].Success ? match.Groups[4].Value.Split('.') : [];
             version = new([match.Groups[1].Value, match.Groups[2].Value, match.Groups[3].Value], pre);
             return match.Success && !pre.Any(p => p.Length > 1 && p[0] == '0' && p.All(char.IsAsciiDigit));
