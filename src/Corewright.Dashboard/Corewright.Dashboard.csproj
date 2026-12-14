@@ -11,7 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Pin the native WebView2Loader.dll to the NuGet package version without pulling in WinForms/WPF managed wrappers. -->
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" ExcludeAssets="all" GeneratePathProperty="true" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" ExcludeAssets="all" GeneratePathProperty="true" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Corewright.Core\Corewright.Core.csproj" />
