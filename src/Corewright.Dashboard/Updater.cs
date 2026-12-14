@@ -19,6 +19,7 @@ internal sealed partial class DashboardUpdater(Action<DashboardUpdater.Status> c
     private static readonly string CachePath = Path.Combine(AppPaths.UserDataDirectory, "update-check.json");
     private static readonly string ChannelPath = Path.Combine(AppPaths.UserDataDirectory, "update-channel.json");
     private readonly CancellationTokenSource _closed = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private Cache _cache = ReadCache();
     private string _channel = ReadChannel();
     private bool _busy;
@@ -100,31 +101,48 @@ internal sealed partial class DashboardUpdater(Action<DashboardUpdater.Status> c
     internal async Task HandleAsync(string action, bool automatic, string? channel = null)
     {
         if (_closed.IsCancellationRequested) return;
-        if (action == "update-channel" && !_busy)
+        if (action == "update-status")
         {
-            SetChannel(channel ?? "");
-            action = "update-check";
-            automatic = false;
+            if (await _gate.WaitAsync(0))
+            {
+                try { Post(); } finally { _gate.Release(); }
+            }
+            else Post();
+            return;
         }
-        if (action == "update-status" || _busy) { Post(); return; }
-        _busy = true;
+        if (!await _gate.WaitAsync(0)) { Post(); return; }
         try
         {
-            if (action == "update-install") await InstallAsync();
-            else if (!automatic || _cache.CheckedAt is not { } checkedAt || DateTimeOffset.UtcNow - checkedAt >= TimeSpan.FromDays(1))
-                await CheckAsync();
-        }
-        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
-        catch (Exception e)
-        {
-            _phase = "error";
-            _message = e is Win32Exception { NativeErrorCode: 1223 } ? "Administrator approval was cancelled." :
-                e is OperationCanceledException ? "The update operation timed out. Try again." : e.Message;
+            if (_closed.IsCancellationRequested) return;
+            if (action == "update-channel")
+            {
+                SetChannel(channel ?? "");
+                action = "update-check";
+                automatic = false;
+            }
+            _busy = true;
+            try
+            {
+                if (action == "update-install") await InstallAsync();
+                else if (!automatic || _cache.CheckedAt is not { } checkedAt || DateTimeOffset.UtcNow - checkedAt >= TimeSpan.FromDays(1))
+                    await CheckAsync();
+            }
+            catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                _phase = "error";
+                _message = e is Win32Exception { NativeErrorCode: 1223 } ? "Administrator approval was cancelled." :
+                    e is OperationCanceledException ? "The update operation timed out. Try again." : e.Message;
+            }
+            finally
+            {
+                _busy = false;
+                if (!_closed.IsCancellationRequested) Post();
+            }
         }
         finally
         {
-            _busy = false;
-            if (!_closed.IsCancellationRequested) Post();
+            _gate.Release();
         }
     }
 

@@ -82,10 +82,7 @@ export function Devices() {
             <span className="secondary">Virtual adapters</span>
             <Toggle
               value={hidden}
-              onChange={(v) => {
-                setHidden(v)
-                data.reload()
-              }}
+              onChange={setHidden}
             />
           </label>
         }

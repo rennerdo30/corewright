@@ -34,6 +34,7 @@ export const iconUrl = (path?: string) =>
 
 const descriptions = new Map<string, string>()
 const pending = new Set<string>()
+const descListeners = new Set<() => void>()
 
 // Seed from the native host's parallel boot prefetch so the initial Overview render already has friendly app names.
 const bootDesc = window.__COREWRIGHT__?.initial?.descriptions
@@ -42,20 +43,32 @@ if (bootDesc) {
 }
 
 /**
- * File descriptions ("Google Chrome") for exe paths, fetched in a single batched background request
+ * File descriptions ("Google Chrome") for exe paths, fetched in bounded batched background requests
  * from the host and cached for the session (plus persisted on disk by the host).
  */
 export function useDescriptions(paths: (string | undefined)[]): Map<string, string> {
   const [, bump] = useState(0)
+
+  useEffect(() => {
+    const onUpdate = () => bump((n) => n + 1)
+    descListeners.add(onUpdate)
+    return () => {
+      descListeners.delete(onUpdate)
+    }
+  }, [])
+
   let missing: string[] | undefined
   if (isHost) {
+    let encodedLen = 0
     for (let i = 0; i < paths.length; i++) {
       const p = paths[i]
       if (!p || descriptions.has(p) || pending.has(p)) continue
       if (!missing) missing = []
       if (!missing.includes(p)) {
+        const pieceLen = encodeURIComponent(p).length + 3
+        if (missing.length > 0 && (missing.length >= 40 || encodedLen + pieceLen > 4000)) break
         missing.push(p)
-        if (missing.length >= 40) break
+        encodedLen += pieceLen
       }
     }
   }
@@ -65,7 +78,6 @@ export function useDescriptions(paths: (string | undefined)[]): Map<string, stri
     if (!isHost || !missingKey) return
     const batch = missingKey.split('\n').filter((p) => p && !descriptions.has(p) && !pending.has(p))
     if (batch.length === 0) return
-    let alive = true
     for (const p of batch) pending.add(p)
     const qs = batch.map((p) => `p=${encodeURIComponent(p)}`).join('&')
     fetch(`https://corewright.host/describe-batch?${qs}`)
@@ -78,11 +90,8 @@ export function useDescriptions(paths: (string | undefined)[]): Map<string, stri
       })
       .finally(() => {
         for (const p of batch) pending.delete(p)
-        if (alive) bump((n) => n + 1)
+        for (const fn of descListeners) fn()
       })
-    return () => {
-      alive = false
-    }
   }, [missingKey])
   return descriptions
 }

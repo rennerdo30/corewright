@@ -146,13 +146,18 @@ export function Spark({ time, values, colorVar, top, topLabel, midLabel, height 
         i++
       }
       const end = i - 1
-      ctx.stroke()
-
       if (end > start) {
+        ctx.stroke()
         ctx.lineTo(xOf(end), height)
         ctx.lineTo(xStart, height)
         ctx.closePath()
         ctx.fill()
+      } else {
+        ctx.fillStyle = color
+        ctx.beginPath()
+        ctx.arc(xStart, yOf(values[start]!), 1.5, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = fill
       }
     }
 

@@ -47,7 +47,7 @@ Write-Host "Tray PID $($tray.Id); setup closes it during the bounded upgrade bel
 try {
 $startupDeadline = (Get-Date).AddSeconds(10)
 while (!(Get-ItemProperty -LiteralPath $runKey -Name Corewright -ErrorAction SilentlyContinue) -and (Get-Date) -lt $startupDeadline) { Start-Sleep -Milliseconds 100 }
-foreach ($file in 'Corewright.Service.exe', 'Corewright.Tray.exe', 'Corewright.Dashboard.exe', 'Corewright.Dashboard.dll', 'Corewright.Dashboard.runtimeconfig.json', 'appsettings.json', 'corewright.ico', 'wwwroot/index.html', 'uninstall.exe', 'install-manifest.txt') {
+foreach ($file in 'Corewright.Service.exe', 'Corewright.Tray.exe', 'Corewright.Dashboard.exe', 'WebView2Loader.dll', 'appsettings.json', 'corewright.ico', 'wwwroot/index.html', 'uninstall.exe', 'install-manifest.txt') {
     Assert (Test-Path -LiteralPath (Join-Path $dir $file)) "installed $file"
 }
 $service = Get-CimInstance Win32_Service -Filter "Name='Corewright'"

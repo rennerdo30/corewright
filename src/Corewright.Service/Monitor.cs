@@ -321,9 +321,13 @@ internal sealed class Monitor : BackgroundService
             int skip = 0;
             if (since is long cutoff)
             {
-                // Ring timestamps are monotonic; skip points already seen by the client.
-                while (skip < _hCount && _hTime[(start + skip) % HistoryCapacity] <= cutoff)
-                    skip++;
+                int newest = (_hNext - 1 + HistoryCapacity) % HistoryCapacity;
+                // If the wall clock stepped backward, return the full ring so clients resync cleanly.
+                if (_hTime[newest] >= cutoff)
+                {
+                    while (skip < _hCount && _hTime[(start + skip) % HistoryCapacity] <= cutoff)
+                        skip++;
+                }
             }
             int count = _hCount - skip;
             if (count <= 0)

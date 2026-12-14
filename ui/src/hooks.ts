@@ -10,7 +10,6 @@ if (boot) {
   if (boot.system) pollCache.set('system', { data: boot.system, at })
   if (boot.topology) pollCache.set('topology', { data: boot.topology, at })
   if (boot.devices) pollCache.set('devices:', { data: boot.devices, at })
-  if (boot.processes) pollCache.set('processes:', { data: boot.processes, at })
 }
 
 /** True while the page is visible. Hidden pages do no work (hard CPU constraint). */
@@ -58,7 +57,7 @@ export function usePoll<T>(load: () => Promise<T>, intervalMs: number, enabled =
 
     const cached = cacheKey ? pollCache.get(cacheKey) : undefined
     const age = cached ? Date.now() - cached.at : Infinity
-    if (cached && nonce === 0 && age < intervalMs) {
+    if (cached && nonce === 0 && age >= 0 && age < intervalMs) {
       setData(cached.data as T)
       timer = window.setTimeout(run, Math.max(50, intervalMs - age))
     } else {

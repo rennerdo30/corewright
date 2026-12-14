@@ -11,6 +11,10 @@ if ((Test-Path $vsInstaller) -and -not ($env:PATH -split ';' -contains $vsInstal
 Push-Location (Join-Path $root 'ui')
 try { npm run build; if ($LASTEXITCODE) { throw 'UI build failed' } } finally { Pop-Location }
 
+# Clean stale artifacts from previous builds (for example old framework-dependent Dashboard DLLs).
+if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
 foreach ($p in 'Corewright.Service', 'Corewright.Tray', 'Corewright.Dashboard') {
     dotnet publish (Join-Path $root "src\$p") -c Release -r win-x64 -o $Out -nologo
     if ($LASTEXITCODE) { throw "$p publish failed" }

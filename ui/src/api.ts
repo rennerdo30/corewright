@@ -15,7 +15,6 @@ declare global {
         system?: SystemInfo
         topology?: Topology
         devices?: DevicesInfo
-        processes?: ProcessRow[]
         descriptions?: Record<string, string>
       }
     }
@@ -72,17 +71,31 @@ async function fetchSystem(): Promise<SystemInfo> {
   const since = lastSystem?.historyTime.length ? lastSystem.historyTime[lastSystem.historyTime.length - 1] : undefined
   const data = await request<SystemInfo>('GET', since ? `/system?since=${since}` : '/system')
   if (since && lastSystem && data.historyTime.length < HISTORY_CAP) {
-    // Delta response: merge only the new history points into our rolling 300-point window.
-    if (data.historyTime.length === 0 || data.historyTime[0] > since) {
-      data.historyTime = appendCapped(lastSystem.historyTime, data.historyTime)
-      data.historyCpu = appendCapped(lastSystem.historyCpu, data.historyCpu)
-      data.historyMemory = appendCapped(lastSystem.historyMemory, data.historyMemory)
-      data.historyIo = appendCapped(lastSystem.historyIo, data.historyIo)
-      data.historyGpu = appendCapped(lastSystem.historyGpu, data.historyGpu)
-      data.historyNetReceive = appendCapped(lastSystem.historyNetReceive, data.historyNetReceive)
-      data.historyNetSend = appendCapped(lastSystem.historyNetSend, data.historyNetSend)
+    const curLast = lastSystem.historyTime.length ? lastSystem.historyTime[lastSystem.historyTime.length - 1] : undefined
+    if (data.historyTime.length === 0) {
+      // No new points since `since`: keep our existing rolling window.
+      data.historyTime = lastSystem.historyTime
+      data.historyCpu = lastSystem.historyCpu
+      data.historyMemory = lastSystem.historyMemory
+      data.historyIo = lastSystem.historyIo
+      data.historyGpu = lastSystem.historyGpu
+      data.historyNetReceive = lastSystem.historyNetReceive
+      data.historyNetSend = lastSystem.historyNetSend
+      if (lastSystem.historyResponsiveness) data.historyResponsiveness = lastSystem.historyResponsiveness
+    } else if (curLast !== undefined && data.historyTime[0] > since) {
+      // Delta response: deduplicate against current tail in case another poll finished concurrently.
+      let skip = 0
+      while (skip < data.historyTime.length && data.historyTime[skip] <= curLast) skip++
+      const slice = <T,>(arr: T[] | undefined) => (arr && skip > 0 ? arr.slice(skip) : arr)
+      data.historyTime = appendCapped(lastSystem.historyTime, slice(data.historyTime))
+      data.historyCpu = appendCapped(lastSystem.historyCpu, slice(data.historyCpu))
+      data.historyMemory = appendCapped(lastSystem.historyMemory, slice(data.historyMemory))
+      data.historyIo = appendCapped(lastSystem.historyIo, slice(data.historyIo))
+      data.historyGpu = appendCapped(lastSystem.historyGpu, slice(data.historyGpu))
+      data.historyNetReceive = appendCapped(lastSystem.historyNetReceive, slice(data.historyNetReceive))
+      data.historyNetSend = appendCapped(lastSystem.historyNetSend, slice(data.historyNetSend))
       if (lastSystem.historyResponsiveness || data.historyResponsiveness)
-        data.historyResponsiveness = appendCapped(lastSystem.historyResponsiveness, data.historyResponsiveness)
+        data.historyResponsiveness = appendCapped(lastSystem.historyResponsiveness, slice(data.historyResponsiveness))
     }
   }
   lastSystem = data

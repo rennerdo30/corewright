@@ -26,7 +26,7 @@ internal static unsafe partial class Win32
     public const uint WS_CLIPCHILDREN = 0x02000000;
     public const uint CS_HREDRAW = 0x0002, CS_VREDRAW = 0x0001;
 
-    public const int SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWMINIMIZED = 2, SW_SHOWMAXIMIZED = 3, SW_RESTORE = 9;
+    public const int SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWMINIMIZED = 2, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5, SW_RESTORE = 9;
     public const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_FRAMECHANGED = 0x0020;
 
     public const int SM_CYSIZEFRAME = 33, SM_CXPADDEDBORDER = 92;

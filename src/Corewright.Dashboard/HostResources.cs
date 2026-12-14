@@ -54,7 +54,9 @@ internal sealed unsafe class HostResources : IDisposable
             using var fs = new FileStream(_cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var br = new BinaryReader(fs, Encoding.UTF8);
             if (fs.Length < 8 || br.ReadUInt32() != CacheMagic) return;
-            int count = Math.Min(br.ReadInt32(), MaxCacheEntries);
+            int rawCount = br.ReadInt32();
+            if (rawCount < 0) return;
+            int count = Math.Min(rawCount, MaxCacheEntries);
             for (int i = 0; i < count; i++)
             {
                 string path = br.ReadString();
@@ -63,8 +65,14 @@ internal sealed unsafe class HostResources : IDisposable
                 bool hasDesc = br.ReadBoolean();
                 string? desc = hasDesc ? br.ReadString() : null;
                 int pngLen = br.ReadInt32();
-                byte[]? png = pngLen >= 0 ? br.ReadBytes(pngLen) : null;
-                _cache[path] = new CacheEntry { WriteTicks = ticks, Length = len, Description = desc, IconPng = png };
+                if (pngLen < -1 || pngLen > 262_144 || pngLen > fs.Length - fs.Position) return;
+                byte[]? png = null;
+                if (pngLen >= 0)
+                {
+                    png = br.ReadBytes(pngLen);
+                    if (png.Length != pngLen) return;
+                }
+                _cache.TryAdd(path, new CacheEntry { WriteTicks = ticks, Length = len, Description = desc, IconPng = png });
             }
         }
         catch { }
@@ -87,12 +95,14 @@ internal sealed unsafe class HostResources : IDisposable
                 foreach (var (path, e) in _cache)
                 {
                     if (written++ >= count) break;
+                    string? desc = Volatile.Read(ref e.Description);
+                    byte[]? png = Volatile.Read(ref e.IconPng);
                     bw.Write(path);
                     bw.Write(e.WriteTicks);
                     bw.Write(e.Length);
-                    bw.Write(e.Description is not null);
-                    if (e.Description is not null) bw.Write(e.Description);
-                    if (e.IconPng is not null) { bw.Write(e.IconPng.Length); bw.Write(e.IconPng); }
+                    bw.Write(desc is not null);
+                    if (desc is not null) bw.Write(desc);
+                    if (png is not null) { bw.Write(png.Length); bw.Write(png); }
                     else bw.Write(-1);
                 }
             }
@@ -116,6 +126,11 @@ internal sealed unsafe class HostResources : IDisposable
     /// <summary>Called on UI thread from WebResourceRequested. Cache hits answer instantly; misses defer to background.</summary>
     public void HandleRequest(nint env, nint args, string uriText)
     {
+        if (_disposed)
+        {
+            SendImmediate(env, args, 503, "Closing", Cors, null);
+            return;
+        }
         if (!Uri.TryCreate(uriText, UriKind.Absolute, out var uri))
         {
             SendImmediate(env, args, 404, "Not Found", Cors, null);
@@ -130,18 +145,18 @@ internal sealed unsafe class HostResources : IDisposable
                 SendImmediate(env, args, 200, "OK", Cors + "Content-Type: application/json", "{}"u8.ToArray());
                 return;
             }
-            // Fast path: all cached in memory!
+            // Fast path: snapshot cached descriptions in one pass (avoids TOCTOU re-reads).
+            var cachedDict = new Dictionary<string, string>(paths.Count, StringComparer.OrdinalIgnoreCase);
             bool allCached = true;
             foreach (var p in paths)
             {
-                if (!_cache.TryGetValue(p, out var e) || e.Description is null) { allCached = false; break; }
+                if (!_cache.TryGetValue(p, out var e) || Volatile.Read(ref e.Description) is not { } d) { allCached = false; break; }
+                cachedDict[p] = d;
             }
             if (allCached)
             {
-                var dict = new Dictionary<string, string>(paths.Count, StringComparer.OrdinalIgnoreCase);
-                foreach (var p in paths) dict[p] = _cache[p].Description!;
                 SendImmediate(env, args, 200, "OK", Cors + "Content-Type: application/json",
-                    JsonSerializer.SerializeToUtf8Bytes(dict, DashboardJson.Default.DictionaryStringString));
+                    JsonSerializer.SerializeToUtf8Bytes(cachedDict, DashboardJson.Default.DictionaryStringString));
                 return;
             }
             if (WebView2Native.ResArgs_GetDeferral(args, out nint def) != WebView2Native.S_OK)
@@ -168,10 +183,10 @@ internal sealed unsafe class HostResources : IDisposable
 
         if (uri.AbsolutePath == "/icon")
         {
-            if (_cache.TryGetValue(path, out var cached) && cached.IconPng is not null)
+            if (_cache.TryGetValue(path, out var cached) && Volatile.Read(ref cached.IconPng) is { } cachedPng)
             {
-                if (cached.IconPng.Length == 0) SendImmediate(env, args, 404, "Not Found", Cors, null);
-                else SendImmediate(env, args, 200, "OK", Cors + "Content-Type: image/png", cached.IconPng);
+                if (cachedPng.Length == 0) SendImmediate(env, args, 404, "Not Found", Cors, null);
+                else SendImmediate(env, args, 200, "OK", Cors + "Content-Type: image/png", cachedPng);
                 return;
             }
             if (WebView2Native.ResArgs_GetDeferral(args, out nint def) != WebView2Native.S_OK)
@@ -181,7 +196,10 @@ internal sealed unsafe class HostResources : IDisposable
             }
             WebView2Native.AddRef(args);
             EnsureIconThread();
-            if (!_iconQueue.TryAdd((path, args, def)))
+            bool added = false;
+            try { added = !_disposed && _iconQueue.TryAdd((path, args, def)); }
+            catch (InvalidOperationException) { added = false; }
+            if (!added)
             {
                 SendImmediate(env, args, 404, "Not Found", Cors, null);
                 WebView2Native.Deferral_Complete(def);
@@ -193,9 +211,9 @@ internal sealed unsafe class HostResources : IDisposable
 
         if (uri.AbsolutePath == "/describe")
         {
-            if (_cache.TryGetValue(path, out var cached) && cached.Description is not null)
+            if (_cache.TryGetValue(path, out var cached) && Volatile.Read(ref cached.Description) is { } cachedDesc)
             {
-                var body = JsonSerializer.SerializeToUtf8Bytes(new DescribeResponse(cached.Description), DashboardJson.Default.DescribeResponse);
+                var body = JsonSerializer.SerializeToUtf8Bytes(new DescribeResponse(cachedDesc), DashboardJson.Default.DescribeResponse);
                 SendImmediate(env, args, 200, "OK", Cors + "Content-Type: application/json", body);
                 return;
             }
@@ -237,12 +255,8 @@ internal sealed unsafe class HostResources : IDisposable
 
     private void CompleteAsync(CompletedWork work)
     {
-        if (_disposed)
-        {
-            WebView2Native.Release(work.Deferral);
-            WebView2Native.Release(work.Args);
-            return;
-        }
+        // Never Release UI-thread STA COM pointers off-thread; during teardown the process exits cleanly.
+        if (_disposed) return;
         _completed.Enqueue(work);
         PostMessageW(_hwnd, _doneMsg, 0, 0);
     }
@@ -283,12 +297,8 @@ internal sealed unsafe class HostResources : IDisposable
         {
             foreach (var (path, args, def) in _iconQueue.GetConsumingEnumerable())
             {
-                if (_disposed)
-                {
-                    WebView2Native.Release(def);
-                    WebView2Native.Release(args);
-                    continue;
-                }
+                // Never Release UI-thread STA COM pointers from the icon thread on shutdown.
+                if (_disposed) return;
                 byte[]? png = GetOrExtractIcon(path);
                 if (png is { Length: > 0 })
                     CompleteAsync(new(args, def, 200, "OK", Cors + "Content-Type: image/png", png));
@@ -306,13 +316,13 @@ internal sealed unsafe class HostResources : IDisposable
         {
             var fi = new FileInfo(path);
             if (!fi.Exists) return null;
-            ticks = fi.LastWriteTimeUtc.Ticks;
-            len = fi.Length;
-            if (_cache.TryGetValue(path, out var existing) && existing.WriteTicks == ticks && existing.Length == len)
-                return existing;
-            var fresh = new CacheEntry { WriteTicks = ticks, Length = len };
-            _cache[path] = fresh;
-            return fresh;
+            long t = fi.LastWriteTimeUtc.Ticks;
+            long l = fi.Length;
+            ticks = t; len = l;
+            var entry = _cache.GetOrAdd(path, static (_, state) => new CacheEntry { WriteTicks = state.t, Length = state.l }, (t, l));
+            if (entry.WriteTicks == t && entry.Length == l) return entry;
+            var fresh = new CacheEntry { WriteTicks = t, Length = l };
+            return _cache.TryUpdate(path, fresh, entry) ? fresh : _cache.GetOrAdd(path, fresh);
         }
         catch { return null; }
     }
@@ -321,11 +331,11 @@ internal sealed unsafe class HostResources : IDisposable
     {
         var entry = ValidateEntry(path, out _, out _);
         if (entry is null) return "";
-        if (entry.Description is not null) return entry.Description;
+        if (Volatile.Read(ref entry.Description) is { } cached) return cached;
         string text = "";
         try { text = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim() ?? ""; }
         catch { }
-        entry.Description = text;
+        Volatile.Write(ref entry.Description, text);
         Volatile.Write(ref _dirty, 1);
         return text;
     }
@@ -334,9 +344,9 @@ internal sealed unsafe class HostResources : IDisposable
     {
         var entry = ValidateEntry(path, out _, out _);
         if (entry is null) return null;
-        if (entry.IconPng is not null) return entry.IconPng.Length == 0 ? null : entry.IconPng;
+        if (Volatile.Read(ref entry.IconPng) is { } cached) return cached.Length == 0 ? null : cached;
         byte[]? png = ExtractIconPng(path);
-        entry.IconPng = png ?? [];
+        Volatile.Write(ref entry.IconPng, png ?? []);
         Volatile.Write(ref _dirty, 1);
         return png;
     }
@@ -407,25 +417,32 @@ internal sealed unsafe class HostResources : IDisposable
                     for (int i = 3; i < bgra.Length; i += 4)
                         if (bgra[i] != 0) { hasAlpha = true; break; }
 
-                    if (!hasAlpha && ii.hbmMask != 0)
+                    if (!hasAlpha)
                     {
-                        byte[] mask = new byte[w * h * 4];
-                        fixed (byte* pm = mask)
-                            if (GetDIBits(hdc, ii.hbmMask, 0, (uint)h, pm, &bmi, DIB_RGB_COLORS) != 0)
-                            {
-                                for (int i = 0; i < bgra.Length; i += 4)
-                                    bgra[i + 3] = mask[i] == 0 ? (byte)255 : (byte)0;
-                            }
-                            else
-                            {
-                                for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
-                            }
+                        if (ii.hbmMask != 0)
+                        {
+                            byte[] mask = new byte[w * h * 4];
+                            fixed (byte* pm = mask)
+                                if (GetDIBits(hdc, ii.hbmMask, 0, (uint)h, pm, &bmi, DIB_RGB_COLORS) != 0)
+                                {
+                                    for (int i = 0; i < bgra.Length; i += 4)
+                                        bgra[i + 3] = mask[i] == 0 ? (byte)255 : (byte)0;
+                                }
+                                else
+                                {
+                                    for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+                                }
+                        }
+                        else
+                        {
+                            for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+                        }
                     }
                 }
                 else if (ii.hbmMask != 0)
                 {
                     BITMAP bm;
-                    if (GetObjectW(ii.hbmMask, sizeof(BITMAP), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight < 2) return null;
+                    if (GetObjectW(ii.hbmMask, sizeof(BITMAP), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight < 2 || bm.bmWidth > 256 || bm.bmHeight > 512) return null;
                     w = bm.bmWidth;
                     h = bm.bmHeight / 2;
                     byte[] full = new byte[w * h * 2 * 4];
@@ -546,7 +563,10 @@ internal sealed unsafe class HostResources : IDisposable
             int eq = seg.IndexOf('=');
             if (eq <= 0) continue;
             if (seg[..eq].Equals(key.AsSpan(), StringComparison.Ordinal))
-                return Uri.UnescapeDataString(seg[(eq + 1)..].ToString().Replace('+', ' '));
+            {
+                try { return Uri.UnescapeDataString(seg[(eq + 1)..].ToString().Replace('+', ' ')); }
+                catch (UriFormatException) { return null; }
+            }
         }
         return null;
     }
@@ -561,7 +581,10 @@ internal sealed unsafe class HostResources : IDisposable
             int eq = seg.IndexOf('=');
             if (eq <= 0) continue;
             if (seg[..eq].Equals(key.AsSpan(), StringComparison.Ordinal))
-                list.Add(Uri.UnescapeDataString(seg[(eq + 1)..].ToString().Replace('+', ' ')));
+            {
+                try { list.Add(Uri.UnescapeDataString(seg[(eq + 1)..].ToString().Replace('+', ' '))); }
+                catch (UriFormatException) { }
+            }
         }
         return list;
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import type { Page } from '../App'
 import { Spark, niceCeil } from '../components/Spark'
@@ -22,15 +22,6 @@ export function Overview({ onOpen }: { onOpen: (p: Page) => void }) {
   })
   const historyQuery = Object.values(selection).filter((id) => id !== 'all').join(',')
   const devices = usePoll(() => api.devices(historyQuery), 1000, true, `devices:${historyQuery}`)
-  const didMount = useRef(false)
-  useEffect(() => {
-    if (!didMount.current) {
-      didMount.current = true
-      return
-    }
-    devices.reload()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyQuery])
   const choose = (kind: string, id: string) => {
     const next = { ...selection, [kind]: id }; setSelection(next)
     localStorage.setItem('corewright.devices', JSON.stringify(next))

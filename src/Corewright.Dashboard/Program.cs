@@ -94,7 +94,8 @@ internal static class Program
     private static nint _envHandler, _ctrlHandler, _msgHandler, _navHandler, _resHandler;
 
     private static HostResources? _resources;
-    private static DashboardUpdater? _updater;
+    private static readonly Lock UpdaterLock = new();
+    private static Task<DashboardUpdater>? _updaterTask;
     private static EventWaitHandle? _exitEvent;
     private static readonly ConcurrentQueue<Action> UiQueue = new();
     private static Task<PrefetchResult>? _prefetchTask;
@@ -106,7 +107,6 @@ internal static class Program
         string? SystemJson,
         string? TopologyJson,
         string? DevicesJson,
-        string? ProcessesJson,
         Dictionary<string, string>? TopDescriptions);
 
     [STAThread]
@@ -150,7 +150,7 @@ internal static class Program
                 hIcon = icon,
                 hIconSm = icon,
                 hCursor = LoadCursorW(0, 32512 /* IDC_ARROW */),
-                hbrBackground = _bgBrush,
+                hbrBackground = 0, // WM_ERASEBKGND always paints _bgBrush so ApplyTheme can safely replace it
                 lpszClassName = cls,
             };
             RegisterClassExW(&wc);
@@ -190,6 +190,7 @@ internal static class Program
         waitHandles[1] = exit.SafeWaitHandle.DangerousGetHandle();
 
         MSG msg;
+        bool exitPosted = false;
         while (!_closed)
         {
             while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
@@ -200,9 +201,15 @@ internal static class Program
             }
             if (_closed) break;
 
-            uint r = MsgWaitForMultipleObjects(2, waitHandles, false, INFINITE, QS_ALLINPUT);
+            uint waitCount = exitPosted ? 1u : 2u;
+            uint r = MsgWaitForMultipleObjects(waitCount, waitHandles, false, INFINITE, QS_ALLINPUT);
+            if (r == 0xFFFFFFFFu) break; // WAIT_FAILED
             if (r == WAIT_OBJECT_0) BringToFront();
-            else if (r == WAIT_OBJECT_0 + 1) PostMessageW(_hwnd, WM_CLOSE, 0, 0);
+            else if (r == WAIT_OBJECT_0 + 1 && !exitPosted)
+            {
+                exitPosted = true;
+                PostMessageW(_hwnd, WM_CLOSE, 0, 0);
+            }
         }
 
         Cleanup();
@@ -358,11 +365,11 @@ internal static class Program
         sb.Append(IsZoomed(_hwnd) ? "true" : "false");
         sb.Append(",\"active\":");
         sb.Append(GetActiveWindow() == _hwnd ? "true" : "false");
-        sb.Append("}");
-
+        sb.Append("}};");
+        // Isolate prefetched API payloads in a separate try/catch so a malformed response can never break window.__COREWRIGHT__.token.
         if (pre is not null && (pre.SystemJson is not null || pre.StatusJson is not null))
         {
-            sb.Append(",\"initial\":{\"at\":").Append(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            sb.Append("try{window.__COREWRIGHT__.initial={\"at\":").Append(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             if (pre.StatusJson is not null) sb.Append(",\"status\":").Append(pre.StatusJson);
             if (pre.SystemJson is not null) sb.Append(",\"system\":").Append(pre.SystemJson);
             if (pre.TopologyJson is not null) sb.Append(",\"topology\":").Append(pre.TopologyJson);
@@ -372,9 +379,8 @@ internal static class Program
                 sb.Append(",\"descriptions\":");
                 sb.Append(JsonSerializer.Serialize(pre.TopDescriptions, DashboardJson.Default.DictionaryStringString));
             }
-            sb.Append('}');
+            sb.Append("};}catch{}");
         }
-        sb.Append("};");
 
         // Fire-and-forget AddScriptToExecuteOnDocumentCreated (handler = 0): WebView2 queues it FIFO
         // ahead of the immediately following Navigate(), saving a ~35 ms COM IPC roundtrip!
@@ -390,7 +396,7 @@ internal static class Program
     {
         _resources?.LoadDiskCache();
         var ep = EndpointInfo.TryReadAny();
-        if (ep is null) return new(null, null, null, null, null, null, null);
+        if (ep is null) return new(null, null, null, null, null, null);
         return await FetchInitialDataAsync(ep);
     }
 
@@ -411,7 +417,7 @@ internal static class Program
             var topPaths = ExtractTopProcessPaths(procsJson, 8);
             if (topPaths.Count > 0) topDesc = _resources.DescribeManyBackground(topPaths);
         }
-        return new(ep, tStatus.Result, tSystem.Result, tTopo.Result, tDev.Result, tProcs.Result, topDesc);
+        return new(ep, tStatus.Result, tSystem.Result, tTopo.Result, tDev.Result, topDesc);
     }
 
     private static async Task<string?> GetJsonAsync(EndpointInfo ep, string path)
@@ -422,7 +428,10 @@ internal static class Program
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.Token);
             using var res = await PrefetchHttp.SendAsync(req);
             if (!res.IsSuccessStatusCode) return null;
-            return await res.Content.ReadAsStringAsync();
+            if (res.Content.Headers.ContentType?.MediaType is not { } mt || !mt.Contains("json", StringComparison.OrdinalIgnoreCase))
+                return null;
+            string text = (await res.Content.ReadAsStringAsync()).Trim();
+            return text.Length >= 2 && (text[0] == '{' || text[0] == '[') ? text : null;
         }
         catch { return null; }
     }
@@ -537,12 +546,19 @@ internal static class Program
     private static async Task OnUpdateMessageAsync(string action, bool automatic, string? channel = null)
     {
         if (_closed) return;
-        _updater ??= await Task.Run(() => new DashboardUpdater(state =>
+        Task<DashboardUpdater> task;
+        lock (UpdaterLock)
         {
-            string msg = JsonSerializer.Serialize(state, DashboardJson.Default.Status);
-            PostUi(() => { if (_wv != 0) WebView2Native.Wv_PostWebMessageAsJson(_wv, msg); });
-        }));
-        await _updater.HandleAsync(action, automatic, channel);
+            _updaterTask ??= Task.Run(() => new DashboardUpdater(state =>
+            {
+                string msg = JsonSerializer.Serialize(state, DashboardJson.Default.Status);
+                PostUi(() => { if (_wv != 0) WebView2Native.Wv_PostWebMessageAsJson(_wv, msg); });
+            }));
+            task = _updaterTask;
+        }
+        var updater = await task;
+        if (_closed) { updater.Dispose(); return; }
+        await updater.HandleAsync(action, automatic, channel);
     }
 
     // ---- Win32 Window Procedure ----------------------------------------------------------------
@@ -658,7 +674,7 @@ internal static class Program
 
     private static void BringToFront()
     {
-        if (!IsWindowVisible(_hwnd)) ShowWindow(_hwnd, SW_SHOWNORMAL);
+        if (!IsWindowVisible(_hwnd)) ShowWindow(_hwnd, SW_SHOW);
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
         ResumeWebView();
         SetForegroundWindow(_hwnd);
@@ -938,9 +954,11 @@ internal static class Program
 
     private static void Cleanup()
     {
-        _updater?.Dispose();
-        _resources?.Dispose();
+        if (_updaterTask is { IsCompletedSuccessfully: true } ut) ut.Result.Dispose();
         if (_wvCtrl != 0) WebView2Native.Ctrl_Close(_wvCtrl);
+        // Drain any already-completed host resource deferrals on the UI thread before disposing resources.
+        _resources?.DrainCompleted(0);
+        _resources?.Dispose();
         WebView2Native.Release(_wv19);
         WebView2Native.Release(_wv13);
         WebView2Native.Release(_wv3);

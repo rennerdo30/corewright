@@ -522,9 +522,9 @@ internal static class Api
                 var provided = auth.AsSpan(prefix.Length);
                 if (provided.Length <= 128)
                 {
-                    Span<byte> buf = stackalloc byte[256];
-                    int written = Encoding.UTF8.GetBytes(provided, buf);
-                    ok = CryptographicOperations.FixedTimeEquals(buf[..written], token);
+                    Span<byte> buf = stackalloc byte[384];
+                    if (Encoding.UTF8.TryGetBytes(provided, buf, out int written))
+                        ok = CryptographicOperations.FixedTimeEquals(buf[..written], token);
                 }
             }
             if (!ok)
