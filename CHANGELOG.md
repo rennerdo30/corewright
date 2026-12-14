@@ -3,6 +3,25 @@
 Release notes for every Corewright version, newest first. The release workflow publishes the section of a version
 as its GitHub release notes.
 
+## 0.1.0-beta.21
+
+### Improved
+
+- **Much faster dashboard startup.** The Corewright window is now a pure Win32 NativeAOT executable (no .NET CLR,
+  WinForms or GDI+ startup overhead, and no .NET 10 Desktop Runtime requirement). The window appears in ~30–90 ms
+  and boots WebView2 with lean browser options in parallel with prefetching live status, system metrics, CPU topology
+  and device data so the Overview paints immediately with no `Loading…` flash.
+- **No UI-thread stalls for app names and icons.** Process icon extraction and friendly app descriptions now run
+  entirely off the UI thread (with batched description requests and a persistent disk cache) so reopening the window
+  never re-scans executable headers on disk.
+- **Lighter, faster UI rendering.** Secondary pages are code-split on demand (cutting the initial JS bundle in half),
+  Overview and Devices sparklines use a lightweight shared-observer Canvas renderer instead of heavy per-card chart
+  instances, tab switches hydrate immediately from a shared in-memory cache, and hot-path allocations in Processes
+  and the CPU map are eliminated.
+- **Lower service idle memory and API overhead.** `GET /api/v1/system` supports incremental `?since=<ms>` history
+  deltas (~95% smaller steady-state polls), API authentication and process include parsing avoid per-request heap
+  allocations, and the service performs a one-shot compacting memory trim after dashboard sessions close.
+
 ## 0.1.0-beta.20
 
 ### New
