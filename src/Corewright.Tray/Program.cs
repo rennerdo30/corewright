@@ -226,6 +226,9 @@ internal static unsafe class Program
         int n = GetClassNameW(hwnd, cls, 64);
         var name = new ReadOnlySpan<char>(cls, n);
         if (name.SequenceEqual("Progman") || name.SequenceEqual("WorkerW") || name.SequenceEqual("Shell_TrayWnd")) return false;
+        // A maximized window with a caption is a normal window, even where it covers the whole monitor: with a taskbar that
+        // hides itself, or on a second monitor without one. Full-screen and borderless games have no caption.
+        if (IsZoomed(hwnd) && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
         if (!GetWindowRect(hwnd, out var r)) return false;
         var info = new MONITORINFO { Size = (uint)sizeof(MONITORINFO) };
         if (!GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &info)) return false;

@@ -53,6 +53,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
 {
     private const int MaxDriftReapply = 3;
     private const int RestoreRetryMs = 60_000;
+    private const int MaxInheritAttempts = 4;
     private readonly Func<long> _nowMs = nowMs ?? (static () => Environment.TickCount64);
 
     private readonly Dictionary<ProcessKey, ProcState> _states = [];
@@ -60,9 +61,21 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
     private readonly Tombstone[] _tombs = new Tombstone[256];
     private int _nextTomb;
     private long _tombsUntil;
+    /// <summary>
+    /// What a new process copies from its parent on Windows (checked on 26300 with own processes, 2026-12-25): CPU priority
+    /// (idle and below normal only), cores, I/O priority and memory priority. Efficiency mode and GPU priority are not
+    /// inherited. The position is the index in the per-process inheritance arrays; <see cref="InheritIndex"/> is its
+    /// inverse, a switch because it runs for every setting of every process each tick.
+    /// </summary>
+    private static readonly Slot[] Inheritable = [Slot.CpuPriority, Slot.Affinity, Slot.IoPriority, Slot.MemoryPriority];
+    private static int InheritIndex(int slot) => (Slot)slot switch
+    {
+        Slot.CpuPriority => 0, Slot.Affinity => 1, Slot.IoPriority => 2, Slot.MemoryPriority => 3, _ => -1,
+    };
+
     /// <param name="Guard">The value came from a PM-49 core guard (isolation or core 0).</param>
     private readonly record struct Inheritance(long From, long Until, long Changed, long Value, long Previous, long Original, bool Guard = false);
-    private readonly record struct Tombstone(ProcessKey Key, ProcessKey? Parent, string Name, Inheritance Cpu, Inheritance Affinity, long Expires);
+    private readonly record struct Tombstone(ProcessKey Key, ProcessKey? Parent, string Name, Inheritance[] History, long Expires);
     private CompiledRuleSet _set = CompiledRuleSet.Empty;
     private int _version;
     private int _stateCapacity;
@@ -212,6 +225,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
                     for (int s = 0; s < Slots.Count; s++) if (st.Owned[s]) Revert(st, s);
                 }
                 else EvaluateProcess(p, st, ctx);
+                if (st.PutBack != 0) ReportPutBack(st);
             }
         }
 
@@ -339,7 +353,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
                 if (st.GuardVersion == _guardVersion) return; // already read: no overlap, or unreadable
                 st.GuardVersion = _guardVersion;
                 if (!actuator.TryRead(p.Key, Slot.Affinity, out long current, out _)) return;
-                own = (st.InheritedMask & (1 << a)) != 0 && current == st.InheritedValue[a] ? (ulong)st.InheritedOriginal[a] : (ulong)current;
+                own = st.InheritedAs(InheritIndex(a), current) is { } original ? (ulong)original : (ulong)current;
             }
             if ((own & trim) == 0) return; // nothing to move; an owned slot reverts to its original
             ulong kept = own & ~trim;
@@ -680,7 +694,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
 
         for (int s = 0; s < Slots.Count; s++)
         {
-            if (s < 2 && st.InheritAttempts[s] > 0 && st.InheritAttempts[s] < 4) continue;
+            if (InheritIndex(s) is >= 0 and var k && st.InheritAttempts[k] is > 0 and < MaxInheritAttempts) continue;
             bool has = (claimed & (1 << s)) != 0;
             if (has && ObserveAutopilot && s == (int)Slot.Affinity && CountsTowardCap(rules[wantRule[s]]) &&
                 (!AffinityModes.IsDynamic(want[s]) || (Placer?.Resolve(p, want[s], ctx) ?? 0) != 0))
@@ -702,29 +716,31 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
         }
     }
 
-    // Only two slots inherit on Windows. Keep their creation-time provenance even after a put-back.
+    // Keep the creation-time provenance of the inheritable settings even after a put-back.
     private void Remember(ProcState st)
     {
-        if (st.History[0].From == 0 && st.History[1].From == 0 &&
-            !FindInheritance(st.Parent, 0, st.Key.CreateTime, out _, out _) && !FindInheritance(st.Parent, 1, st.Key.CreateTime, out _, out _)) return;
+        bool relevant = false;
+        for (int k = 0; k < Inheritable.Length && !relevant; k++)
+            relevant = st.History[k].From != 0 || FindInheritance(st.Parent, k, st.Key.CreateTime, out _, out _);
+        if (!relevant) return;
         _tombsUntil = _nowMs() + 30_000;
-        _tombs[_nextTomb++ % _tombs.Length] = new(st.Key, st.Parent, st.Name,
-            st.History[0], st.History[1], _nowMs() + 30_000);
+        _tombs[_nextTomb++ % _tombs.Length] = new(st.Key, st.Parent, st.Name, st.History, _nowMs() + 30_000);
     }
 
-    private bool FindInheritance(ProcessKey? parent, int slot, long created, out Inheritance source, out string name)
+    /// <param name="k">Index into <see cref="Inheritable"/>.</param>
+    private bool FindInheritance(ProcessKey? parent, int k, long created, out Inheritance source, out string name)
     {
         source = default; name = "";
         for (int depth = 0; depth < 32 && parent is { } key; depth++)
         {
             if (_states.TryGetValue(key, out var st))
-            { source = st.History[slot]; name = st.Name; parent = st.Parent; }
+            { source = st.History[k]; name = st.Name; parent = st.Parent; }
             else
             {
                 bool found = false;
                 foreach (var t in _tombs)
                     if (t.Key == key && t.Expires > _nowMs())
-                    { source = slot == 0 ? t.Cpu : t.Affinity; name = t.Name; parent = t.Parent; found = true; break; }
+                    { source = t.History[k]; name = t.Name; parent = t.Parent; found = true; break; }
                 if (!found) return false;
             }
             if (source.From != 0 && created > source.From && (source.Until == 0 || created <= source.Until)) return true;
@@ -734,45 +750,59 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
 
     private void UndoInherited(ProcessInfo p, ProcState st)
     {
-        for (int s = 0; s < 2; s++)
+        for (int k = 0; k < Inheritable.Length; k++)
         {
-            if (st.InheritAttempts[s] >= 4) continue;
-            if (!FindInheritance(p.Parent, s, p.Key.CreateTime, out var source, out var name))
-            { st.InheritAttempts[s] = 4; continue; }
-            st.InheritAttempts[s]++;
+            if (st.InheritAttempts[k] >= MaxInheritAttempts) continue;
+            if (!FindInheritance(p.Parent, k, p.Key.CreateTime, out var source, out var name))
+            { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
+            st.InheritAttempts[k]++;
             long inherited = p.Key.CreateTime < source.Changed ? source.Previous : source.Value;
-            var slot = (Slot)s;
-            if (slot == Slot.CpuPriority && !Slots.IsInheritedPriority(inherited)) { st.InheritAttempts[s] = 4; continue; }
+            var slot = Inheritable[k];
+            if (slot == Slot.CpuPriority && !Slots.IsInheritedPriority(inherited)) { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
             if (!actuator.TryRead(p.Key, slot, out long current, out var readError))
             {
-                if (st.InheritAttempts[s] == 4)
+                if (st.InheritAttempts[k] == MaxInheritAttempts)
                     sink.Emit(new(EngineEventKind.Failed, p.Key.Pid, p.Name, null, Slots.Name(slot), null,
                         $"inherited from {name}; could not inspect value after four attempts: {readError}"));
                 continue;
             }
-            if (current != inherited) { st.InheritAttempts[s] = 4; continue; }
-            st.InheritedMask |= 1 << s;
-            st.InheritedValue[s] = inherited;
-            st.InheritedOriginal[s] = source.Original;
+            if (current != inherited) { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
+            st.InheritedMask |= 1 << k;
+            st.InheritedValue[k] = inherited;
+            st.InheritedOriginal[k] = source.Original;
             // Carried provenance is useful even when this process has no rule, or its put-back fails.
-            st.History[s] = new(p.Key.CreateTime, 0, p.Key.CreateTime, inherited, inherited, source.Original, source.Guard);
+            st.History[k] = new(p.Key.CreateTime, 0, p.Key.CreateTime, inherited, inherited, source.Original, source.Guard);
             // A child of a guarded parent would be put back and trimmed again in the same tick, with an Activity line per
             // process start (review M6). While guards run, keep the inherited trim; the guard claims it with the real
             // original (InheritedOriginal), so it is restored when the guard ends.
             if (slot == Slot.Affinity && source.Guard && GuardsClaim(p, source.Original))
-            { st.InheritAttempts[s] = 4; continue; }
+            { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
             if (!actuator.TryWrite(p.Key, slot, source.Original, out var error))
             {
-                if (st.InheritAttempts[s] == 4)
+                if (st.InheritAttempts[k] == MaxInheritAttempts)
                     sink.Emit(new(EngineEventKind.Failed, p.Key.Pid, p.Name, null, Slots.Name(slot),
                         Slots.FormatValue(slot, source.Original), $"inherited from {name}; put-back failed after four attempts: {error}"));
                 continue;
             }
-            st.History[s] = st.History[s] with { Until = DateTime.UtcNow.ToFileTimeUtc() };
-            st.InheritAttempts[s] = 4;
-            sink.Emit(new(EngineEventKind.Reverted, p.Key.Pid, p.Name, null, Slots.Name(slot),
-                Slots.FormatValue(slot, source.Original), $"inherited from {name}; put back"));
+            st.History[k] = st.History[k] with { Until = DateTime.UtcNow.ToFileTimeUtc() };
+            st.InheritAttempts[k] = MaxInheritAttempts;
+            st.PutBack |= 1 << k;
+            st.PutBackFrom = name;
         }
+    }
+
+    /// <summary>
+    /// One Activity line per setting put back, but not when a rule of the process took the setting again in the same tick:
+    /// every compiler a build driver starts would otherwise add a "put back" line next to its "applied" line.
+    /// </summary>
+    private void ReportPutBack(ProcState st)
+    {
+        for (int k = 0; k < Inheritable.Length; k++)
+            if ((st.PutBack & (1 << k)) != 0 && !st.IsApplied[(int)Inheritable[k]])
+                sink.Emit(new(EngineEventKind.Reverted, st.Key.Pid, st.Name, null, Slots.Name(Inheritable[k]),
+                    Slots.FormatValue(Inheritable[k], st.InheritedOriginal[k]), $"inherited from {st.PutBackFrom}; put back"));
+        st.PutBack = 0;
+        st.PutBackFrom = null;
     }
 
     private static bool IsActive(CompiledRule r, int i, ProcessInfo p, ProcState st, EvalContext ctx)
@@ -894,8 +924,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
                 return;
             }
             long observed = original;
-            if (s < 2 && (st.InheritedMask & (1 << s)) != 0 && original == st.InheritedValue[s])
-                original = st.InheritedOriginal[s];
+            original = st.InheritedAs(InheritIndex(s), original) ?? original;
             st.Original[s] = Journal?.OriginalOf(p.Key, slot, original) ?? original;
             if (st.Original[s] != observed) previousApplied = observed;
         }
@@ -917,11 +946,11 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
             // only ends with a confirmed restore; a reapply of the same value after a failed restore keeps it.
             if (!st.IsApplied[s]) { st.ModifiedSince[s] = nowFt; st.PreviousApplied[s] = value; st.ChangedAt[s] = nowFt; }
             else if (st.Applied[s] != value) { st.PreviousApplied[s] = st.Applied[s]; st.ChangedAt[s] = nowFt; }
-            if (s < 2)
+            if (InheritIndex(s) is >= 0 and var k)
             {
-                var h = st.History[s];
+                var h = st.History[k];
                 long from = st.IsApplied[s] && h.Until == 0 ? h.From : nowFt;
-                st.History[s] = new(from, 0, nowFt, value, st.IsApplied[s] ? st.Applied[s] : value, st.Original[s], rule!.Quiet);
+                st.History[k] = new(from, 0, nowFt, value, st.IsApplied[s] ? st.Applied[s] : value, st.Original[s], rule!.Quiet);
             }
             st.Owned[s] = true;
             st.IsApplied[s] = true;
@@ -979,8 +1008,8 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
             st.RestoreRetry[s] = now + RestoreRetryMs;
             return; // Every slot keeps ownership and its first original until confirmed restoration or exit.
         }
-        if (s < 2 && st.History[s].From != 0)
-            st.History[s] = st.History[s] with { Until = DateTime.UtcNow.ToFileTimeUtc() };
+        if (InheritIndex(s) is >= 0 and var k && st.History[k].From != 0)
+            st.History[k] = st.History[k] with { Until = DateTime.UtcNow.ToFileTimeUtc() };
         st.RevertFailed &= ~(1 << s);
         if (slot == Slot.Affinity && st.IsApplied[s] && CountsTowardCap(st.AppliedRule[s])) AutopilotPlaced--;
         st.IsApplied[s] = false;
@@ -1023,10 +1052,18 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
         public ProcessKey? Parent;
         public string? Program;
         public int ServicesVersion;
-        public readonly Inheritance[] History = new Inheritance[2];
-        public readonly byte[] InheritAttempts = new byte[2];
-        public readonly long[] InheritedValue = new long[2], InheritedOriginal = new long[2];
+        // Indexed like RuleEngine.Inheritable, and so are the bits of the two masks.
+        public readonly Inheritance[] History = new Inheritance[Inheritable.Length];
+        public readonly byte[] InheritAttempts = new byte[Inheritable.Length];
+        public readonly long[] InheritedValue = new long[Inheritable.Length], InheritedOriginal = new long[Inheritable.Length];
         public int InheritedMask;
+        /// <summary>Settings put back this tick, for one Activity line after the rules ran.</summary>
+        public int PutBack;
+        public string? PutBackFrom;
+
+        /// <summary>The real original when <paramref name="current"/> is a value this process inherited from a changed parent.</summary>
+        public long? InheritedAs(int k, long current) =>
+            k >= 0 && (InheritedMask & (1 << k)) != 0 && current == InheritedValue[k] ? InheritedOriginal[k] : null;
         /// <summary>The guard version at which this unowned process's mask was last read (PM-49).</summary>
         public int GuardVersion;
         public readonly CompiledRule?[] AppliedRule = new CompiledRule?[Slots.Count];

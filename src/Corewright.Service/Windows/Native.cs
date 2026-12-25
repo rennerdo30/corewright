@@ -170,6 +170,15 @@ internal static unsafe partial class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetWindowRect(nint window, out RECT rect);
 
+    public const int GWL_STYLE = -16, WS_CAPTION = 0x00C00000;
+
+    [LibraryImport("user32.dll")]
+    public static partial int GetWindowLongW(nint window, int index);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool IsZoomed(nint window);
+
     [LibraryImport("user32.dll")]
     public static partial nint MonitorFromWindow(nint window, uint flags);
 

@@ -186,7 +186,9 @@ internal sealed class BackgroundClassifier
             // All instances of a program add up: CpuPercent is a share of the whole machine.
             _coresThisTick[p.Program] = _coresThisTick.GetValueOrDefault(p.Program) + p.CpuPercent * logical / 100.0;
             if (p.SessionId == 0) _serviceThisTick[p.Program] = true;
-            if (_foreground.IsForegroundApp(p)) _frontThisTick.Add(p.Program);
+            // Learned from what was really in front. A process with a lost parent is only protected as if it were
+            // (IsForegroundApp); counting it made 15 of 202 programs here "100 % in front", so they were never judged.
+            if (_foreground.IsInFront(p)) _frontThisTick.Add(p.Program);
         }
 
         long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

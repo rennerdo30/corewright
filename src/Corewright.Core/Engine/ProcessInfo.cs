@@ -133,7 +133,11 @@ public sealed class EvalContext
     public string? ForegroundProgram { get; set; }
     public bool ForegroundFrameHost { get; set; }
 
-    public bool IsForegroundApp(ProcessInfo p) => p.Key.Pid == ForegroundPid || p.AppRootUncertain ||
+    /// <summary>Part of the app in front, or possibly: a process whose parent is gone could belong to it, so it is protected too.</summary>
+    public bool IsForegroundApp(ProcessInfo p) => p.AppRootUncertain || IsInFront(p);
+
+    /// <summary>Known to be part of the app in front.</summary>
+    public bool IsInFront(ProcessInfo p) => p.Key.Pid == ForegroundPid ||
         (ForegroundRoot.Pid != 0 && p.AppRoot == ForegroundRoot) ||
         (ForegroundProgram is not null && p.Program == ForegroundProgram) ||
         (ForegroundFrameHost && (p.Name.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) ||
