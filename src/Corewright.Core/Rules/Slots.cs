@@ -60,11 +60,11 @@ public static class Slots
 
     public static string FormatValue(Slot slot, long value) => slot switch
     {
-        Slot.CpuPriority => Camel(((CpuPriorityLevel)value).ToString()),
+        Slot.CpuPriority => Level(CpuLevels, value),
         Slot.Affinity => AffinityParser.Format((ulong)value),
-        Slot.IoPriority => Camel(((IoPriorityLevel)value).ToString()),
-        Slot.GpuPriority => Camel(((GpuPriorityLevel)value).ToString()),
-        Slot.MemoryPriority => Camel(((MemoryPriorityLevel)value).ToString()),
+        Slot.IoPriority => Level(IoLevels, value),
+        Slot.GpuPriority => Level(GpuLevels, value),
+        Slot.MemoryPriority => Level(MemoryLevels, value),
         Slot.EfficiencyMode => value switch { EfficiencyValue.On => "on", EfficiencyValue.Off => "off", _ => "auto" },
         Slot.MemoryLimit or Slot.WorkingSetLimit => value == 0 ? "none" : $"{value} MB",
         Slot.NetworkBlocked => value == 0 ? "allowed" : "blocked",
@@ -95,6 +95,21 @@ public static class Slots
         < 16 => "high",
         _ => "realtime",
     };
+
+    // Level names by value, built once: the process list formats three of them per process and second.
+    private static readonly string?[] CpuLevels = LevelNames<CpuPriorityLevel>(), IoLevels = LevelNames<IoPriorityLevel>(),
+        GpuLevels = LevelNames<GpuPriorityLevel>(), MemoryLevels = LevelNames<MemoryPriorityLevel>();
+
+    private static string Level(string?[] names, long value) =>
+        (value >= 0 && value < names.Length ? names[value] : null) ?? value.ToString();
+
+    private static string?[] LevelNames<T>() where T : struct, Enum
+    {
+        var values = Enum.GetValues<T>();
+        var names = new string?[Convert.ToInt32(values[^1]) + 1]; // GetValues is sorted by value
+        foreach (var v in values) names[Convert.ToInt32(v)] = Camel(v.ToString());
+        return names;
+    }
 
     internal static string Camel(string s) => s.Length == 0 ? s : char.ToLowerInvariant(s[0]) + s[1..];
 
