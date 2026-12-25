@@ -28,6 +28,11 @@ updates:
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
       default-days: 3
+    ignore:
+      # Same major version as the target framework: a newer major replaces the shared framework's assemblies with
+      # copies in the NativeAOT service (larger binary, no benefit). Raise it together with TargetFramework.
+      - dependency-name: "Microsoft.Extensions.*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
