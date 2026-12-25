@@ -231,9 +231,9 @@ internal sealed unsafe class CoreUsageSampler
 /// table's dozens of filter and virtual interfaces were the most expensive part of an idle tick after the process
 /// list.</item>
 /// </list>
-/// Called under Monitor.Sync, except <see cref="ReadTable"/>.
+/// Called under Monitor.Sync, except <see cref="IThreadPoolWorkItem.Execute"/>.
 /// </summary>
-internal sealed unsafe partial class NetworkSampler
+internal sealed unsafe partial class NetworkSampler : IThreadPoolWorkItem
 {
     private const int RowSize = 1352; // MIB_IF_ROW2
     private const int MaxPhysical = 32;
@@ -261,11 +261,11 @@ internal sealed unsafe partial class NetworkSampler
         if (Volatile.Read(ref _reading) != 0 || Volatile.Read(ref _table) != 0) return;
         _reading = 1;
         _generation = generation; // before the read, so a change during it is read again
-        ThreadPool.UnsafeQueueUserWorkItem(static s => s.ReadTable(), this, preferLocal: false);
+        ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
     }
 
     /// <summary>Pool thread; at most one runs.</summary>
-    private void ReadTable()
+    void IThreadPoolWorkItem.Execute()
     {
         if (GetIfTable2(out nint table) == 0)
         {
@@ -277,18 +277,23 @@ internal sealed unsafe partial class NetworkSampler
 
     public void Sample(DeviceMonitor devices, bool active)
     {
-        long inOctets = 0, outOctets = 0, now;
+        long inOctets = 0, outOctets = 0;
         nint table = Interlocked.Exchange(ref _table, 0);
+        long now = _tableTs; // after taking the table: it was written before it
         if (table != 0)
         {
-            now = _tableTs;
             Apply(table, now, devices, active, ref inOctets, ref outOctets);
             _fullReadAt = Environment.TickCount64;
         }
+        // Active: the table's own time and totals; without one yet, keep the last rates. Idle: always the physical
+        // interfaces read now. A table is a tick old, and mixing the two would measure a few milliseconds as an interval.
+        if (active || _physicalCount < 0)
+        {
+            if (table == 0) return;
+        }
         else
         {
-            // Active: the table is not there yet, keep the last rates. Idle: the physical interfaces are enough.
-            if (active || _physicalCount < 0) return;
+            inOctets = outOctets = 0;
             if (!ReadPhysical(ref inOctets, ref outOctets)) { _physicalCount = -1; return; } // one is gone: read the table next tick
             now = System.Diagnostics.Stopwatch.GetTimestamp();
         }
@@ -354,7 +359,7 @@ internal sealed unsafe partial class NetworkSampler
             FreeMibTable(table);
         }
         _physicalCount = physical <= MaxPhysical ? physical : -1; // more than fit: keep reading the table
-        devices.EndNetworkInventory();
+        devices.EndNetworkInventory(current: _generation == devices.InventoryGeneration);
     }
 
     [LibraryImport("iphlpapi.dll")]

@@ -131,7 +131,7 @@ internal static class Api
 
         api.MapGet("/status", () =>
         {
-            lock (m.Sync)
+            using (m.Enter())
                 return TypedResults.Ok(new StatusDto(version, m.IsWindowsService ? "service" : "console",
                     Environment.IsPrivilegedProcess, m.Engine.Paused, m.IntervalMs, m.Sampler.Processes.Count,
                     m.Engine.Version, m.Engine.Rules.Rules.Count(r => !r.Id.StartsWith(AutopilotRules.IdPrefix, StringComparison.Ordinal)),
@@ -148,7 +148,7 @@ internal static class Api
         {
             var (t, c, mem, io, gpu, rx, tx, resp) = m.History(since);
             var topo = m.Topology;
-            lock (m.Sync)
+            using (m.Enter())
                 return TypedResults.Ok(new SystemDto(m.Sampler.SystemCpuPercent, m.Sampler.MemoryTotal, m.Sampler.MemoryUsed,
                     m.Sampler.TotalIoBytesPerSec, m.Sampler.Processes.Count,
                     new CoresDto(topo.LogicalCount, topo.IsHybrid, AffinityParser.Format(topo.PerformanceMask),
@@ -165,7 +165,7 @@ internal static class Api
 
         api.MapGet("/devices", (string? history, bool? includeHidden) =>
         {
-            lock (m.Sync)
+            using (m.Enter())
             {
                 m.Devices.Refresh();
                 return TypedResults.Ok(m.Devices.Snapshot(history, includeHidden == true));
@@ -199,7 +199,7 @@ internal static class Api
             {
                 // Handle reads happen outside the engine lock so the tick is never delayed by a client.
                 ProcessKey[] keys;
-                lock (m.Sync)
+                using (m.Enter())
                 {
                     var list = m.Sampler.Processes;
                     keys = new ProcessKey[list.Count];
@@ -207,7 +207,7 @@ internal static class Api
                 }
                 m.Details.Refresh(keys, groups);
             }
-            lock (m.Sync)
+            using (m.Enter())
             {
                 var list = m.Sampler.Processes;
                 var result = new ProcessDto[list.Count];
@@ -223,13 +223,13 @@ internal static class Api
         {
             const DetailGroups all = DetailGroups.Settings | DetailGroups.Identity | DetailGroups.CommandLine | DetailGroups.Gui;
             ProcessKey key;
-            lock (m.Sync)
+            using (m.Enter())
             {
                 if (!m.Sampler.TryGet(pid, out var p)) return TypedResults.NotFound();
                 key = p.Key;
             }
             m.Details.RefreshOne(key, all);
-            lock (m.Sync)
+            using (m.Enter())
             {
                 if (!m.Sampler.TryGet(pid, out var p) || p.Key != key) return TypedResults.NotFound();
                 return TypedResults.Ok(ToDto(m, p, ext: true, sampler: true, gpu: true, groups: all));
@@ -238,7 +238,7 @@ internal static class Api
 
         api.MapGet("/processes/{pid:int}/explain", IResult (int pid) =>
         {
-            lock (m.Sync)
+            using (m.Enter())
             {
                 if (!m.Sampler.TryGet(pid, out var p)) return TypedResults.NotFound();
                 return TypedResults.Ok(new ExplainDto(pid, p.Name, [.. m.Engine.Explain(p, m.Context)]));
@@ -247,7 +247,7 @@ internal static class Api
 
         api.MapGet("/rules", () =>
         {
-            lock (m.Sync) return TypedResults.Ok(m.RuleSet);
+            using (m.Enter()) return TypedResults.Ok(m.RuleSet);
         });
 
         api.MapPut("/rules", IResult (RuleSet set) =>
@@ -287,7 +287,7 @@ internal static class Api
 
         api.MapGet("/facts", () =>
         {
-            lock (m.Sync) return TypedResults.Ok(new Dictionary<string, string>(m.Facts));
+            using (m.Enter()) return TypedResults.Ok(new Dictionary<string, string>(m.Facts));
         });
 
         api.MapPut("/facts/{key}", IResult (string key, FactValueDto body) =>
@@ -324,7 +324,7 @@ internal static class Api
 
             // Re-importing replaces the previous import; the user's own rules stay untouched.
             RuleSet current;
-            lock (m.Sync) current = m.RuleSet;
+            using (m.Enter()) current = m.RuleSet;
             int replaced = current.Rules.Count(r => r.Id.StartsWith(ProcessLassoImporter.IdPrefix, StringComparison.Ordinal));
             var next = new RuleSet
             {
@@ -338,7 +338,7 @@ internal static class Api
 
         api.MapGet("/settings", () =>
         {
-            lock (m.Sync) return TypedResults.Ok(m.Settings);
+            using (m.Enter()) return TypedResults.Ok(m.Settings);
         });
 
         api.MapPut("/settings", IResult (AppSettings settings) =>
@@ -373,7 +373,7 @@ internal static class Api
 
         api.MapGet("/autopilot/background", () =>
         {
-            lock (m.Sync)
+            using (m.Enter())
                 return TypedResults.Ok(m.Background is { } b
                     ? b.Rows(m.Settings.Autopilot.Background, m.Settings.Autopilot.GameMode).ToArray()
                     : Array.Empty<BackgroundRowDto>());
@@ -381,13 +381,13 @@ internal static class Api
 
         api.MapGet("/autopilot/placements", () =>
         {
-            lock (m.Sync) return TypedResults.Ok(m.Placer.Snapshot(Environment.TickCount64, m.Engine).ToArray());
+            using (m.Enter()) return TypedResults.Ok(m.Placer.Snapshot(Environment.TickCount64, m.Engine).ToArray());
         });
 
         // PM-56: everything Autopilot does right now, core guards included; the dashboard's "Autopilot actions" list.
         api.MapGet("/autopilot/actions", () =>
         {
-            lock (m.Sync)
+            using (m.Enter())
             {
                 ulong all = m.Topology.AllMask;
                 string Fmt(Slot slot, long v) => slot == Slot.Affinity
@@ -406,7 +406,7 @@ internal static class Api
 
         api.MapGet("/autopilot/preview", () =>
         {
-            lock (m.Sync)
+            using (m.Enter())
             {
                 var rows = new List<AutopilotPreviewDto>();
                 int placements = 0;
@@ -533,12 +533,11 @@ internal static class Api
                 LogCall(m, ctx, port, start);
                 return;
             }
-            m.TouchClient();
+            // The tray reports every window switch. That is not someone watching: counting it kept the fast interval, the
+            // disk and GPU probes and the memory of an open dashboard alive while the user just worked (PM-59).
+            if (!ctx.Request.Path.StartsWithSegments("/api/v1/session")) m.TouchClient();
         }
-        // Handlers do their work under Monitor.Sync before their first await; see RaisedPriority.
-        Task handler;
-        using (new RaisedPriority()) handler = next();
-        await handler;
+        await next();
         if (isApi) LogCall(m, ctx, port, start);
     };
 
@@ -553,7 +552,7 @@ internal static class Api
         int? pid = ApiLog.OwnerOf(ctx.Connection.RemotePort, port);
         string? client = null;
         if (pid is int id)
-            lock (m.Sync)
+            using (m.Enter())
                 if (m.Sampler.TryGet(id, out var info)) client = info.Name;
         m.ApiCalls.Add(new ApiCallDto(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), method, path, status,
             (int)Math.Min(int.MaxValue, Environment.TickCount64 - start), pid, client));

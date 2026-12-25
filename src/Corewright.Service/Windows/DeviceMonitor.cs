@@ -204,22 +204,26 @@ internal sealed unsafe class DeviceMonitor : IDisposable
             if (_network.TryGetValue(luid, out var prev)) prev.Info = info with { Values = prev.Info.Values };
             else _network[luid] = new(info);
         }
-        if (!_network.TryGetValue(luid, out var s) || !active) return;
-        // Link state/speeds can change without a device arrival; keep these from the existing GetIfTable2 call.
+        if (!_network.TryGetValue(luid, out var s)) return;
+        // Link state/speeds can change without a device arrival; keep these from the existing GetIfTable2 call, also while
+        // idle, so a dashboard that opens starts with the current state.
         bool connected = *(int*)(r + 1156) == 1;
         ulong rxSpeed = *(ulong*)(r + 1200), txSpeed = *(ulong*)(r + 1192);
         s.Info.Connected = connected; s.Info.ReceiveLinkSpeed = rxSpeed; s.Info.SendLinkSpeed = txSpeed;
+        if (!active) return;
         long rx = *(long*)(r + 1208), tx = *(long*)(r + 1280);
         s.Info.Values.Read = s.Baseline && elapsed > 0 && rx >= s.LastRead ? (rx - s.LastRead) / elapsed : null;
         s.Info.Values.Write = s.Baseline && elapsed > 0 && tx >= s.LastWrite ? (tx - s.LastWrite) / elapsed : null;
         s.LastRead = rx; s.LastWrite = tx; s.Baseline = true;
         s.Info.Values.SampledAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
-    public void EndNetworkInventory()
+    /// <param name="current">No device change was reported since this table was requested. An older table may miss an adapter
+    /// that just arrived, so the inventory stays due and the next table is used too.</param>
+    public void EndNetworkInventory(bool current)
     {
         if (!NetworkInventoryDue) return;
         foreach (var key in _network.Keys.ToArray()) if (!_seenNetwork.Contains(key)) _network.Remove(key);
-        _seenNetwork.Clear(); NetworkInventoryDue = false;
+        _seenNetwork.Clear(); NetworkInventoryDue = !current;
     }
     public void BeginSample(bool active)
     {

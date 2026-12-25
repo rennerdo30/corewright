@@ -118,7 +118,9 @@ internal sealed class Monitor : BackgroundService
             log.LogWarning("rule {Rule}: {Message}", e.RuleName, e.Message);
     }
 
-    public Lock Sync { get; } = new();
+    /// <summary>Guards all state read by the API. Take it with <see cref="Enter"/>.</summary>
+    private Lock Sync { get; } = new();
+    public SyncScope Enter() => new(Sync);
 
     private readonly SettingsStore _settingsStore;
     private readonly GroupStore _groups = new();
@@ -141,12 +143,12 @@ internal sealed class Monitor : BackgroundService
     /// <summary>The unfinished current hour and whether recording is on; for GET /usage.</summary>
     public (UsageHour? Current, bool Enabled) UsageSnapshot()
     {
-        lock (Sync) return (_usage?.Snapshot(), Settings.Usage.Enabled);
+        using (Enter()) return (_usage?.Snapshot(), Settings.Usage.Enabled);
     }
 
     public Task<bool> ClearUsage()
     {
-        lock (Sync) return _usage?.Clear() ?? Task.FromResult(true);
+        using (Enter()) return _usage?.Clear() ?? Task.FromResult(true);
     }
     private bool _reportedFullscreen;
 
@@ -235,7 +237,7 @@ internal sealed class Monitor : BackgroundService
         if (errors.Count > 0) return errors;
         var compiled = CompileAll(set, Settings, errors);
         if (errors.Count > 0) return errors;
-        lock (Sync)
+        using (Enter())
         {
             _store.Save(set);
             RuleSet = set;
@@ -261,7 +263,7 @@ internal sealed class Monitor : BackgroundService
         settings.Version = AppSettings.CurrentVersion;
         var compiled = CompileAll(RuleSet, settings, errors);
         if (errors.Count > 0) return errors;
-        lock (Sync)
+        using (Enter())
         {
             // A client that leaves usage out (written before beta.12) keeps the current value, read under the same lock.
             if (!settings.UsageProvided) settings.Usage = Settings.Usage;
@@ -280,7 +282,7 @@ internal sealed class Monitor : BackgroundService
 
     public void SetFact(string key, string? value)
     {
-        lock (Sync)
+        using (Enter())
         {
             if (value is null) _facts.Remove(key);
             else _facts[key] = value;
@@ -290,7 +292,7 @@ internal sealed class Monitor : BackgroundService
 
     public void ReportForeground(int pid, bool fullscreen, int? sessionId, bool present, int? reporterPid)
     {
-        lock (Sync)
+        using (Enter())
         {
             _reportedForegroundPid = pid;
             _reportedFullscreen = fullscreen;
@@ -314,7 +316,7 @@ internal sealed class Monitor : BackgroundService
 
     public (long[] Time, float[] Cpu, float[] Mem, float[] Io, float[] Gpu, float[] NetRx, float[] NetTx, float[] Resp) History(long? since = null)
     {
-        lock (Sync)
+        using (Enter())
         {
             if (_hCount == 0)
                 return ([], [], [], [], [], [], [], []);
@@ -380,7 +382,7 @@ internal sealed class Monitor : BackgroundService
                     bool slept = Environment.TickCount64 - wallStart - awakeMs > 500;
                     lateness = woken || slept ? double.NaN : Math.Max(0, awakeMs - interval);
                     if (lateness > 30_000) lateness = double.NaN; // backstop, as in usage history
-                    if (slept) lock (Sync) _responsiveness.Resumed();
+                    if (slept) using (Enter()) _responsiveness.Resumed();
                 }
                 catch (OperationCanceledException) { break; }
             }
@@ -388,7 +390,7 @@ internal sealed class Monitor : BackgroundService
         finally
         {
             _stopping = true;
-            lock (Sync)
+            using (Enter())
             {
                 Engine.RevertAll(stopping: true, onUnrestored: e =>
                     _log.LogWarning("Unrestored process {Pid} ({Process}), {Slot}, original {Value}: {Message}",
@@ -420,8 +422,7 @@ internal sealed class Monitor : BackgroundService
 
     private void Tick(double lateness = double.NaN)
     {
-        using var raised = new RaisedPriority();
-        lock (Sync)
+        using (Enter())
         {
             TickProfile.Begin();
             _sampler.Sample();
@@ -656,7 +657,7 @@ internal sealed class Monitor : BackgroundService
         if (id.Length is 0 or > 64 || id.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')))
             return (400, new GroupErrorDto("invalid", "id: 1 to 64 letters, digits, '-', '_' or '.'"));
         if (GroupStore.Validate(request) is { } invalid) return (400, new GroupErrorDto("invalid", invalid));
-        lock (Sync)
+        using (Enter())
         {
             if (Engine.Paused)
             {
@@ -755,18 +756,18 @@ internal sealed class Monitor : BackgroundService
 
     public (int Status, object Body) GetGroup(string id)
     {
-        lock (Sync)
+        using (Enter())
             return _groups.TryGet(id, out var g) ? (200, GroupView(g)) : (404, new GroupErrorDto("unknown-group", null));
     }
 
     public GroupDto[] ListGroups()
     {
-        lock (Sync) return [.. _groups.All.Select(GroupView)];
+        using (Enter()) return [.. _groups.All.Select(GroupView)];
     }
 
     public bool DeleteGroup(string id)
     {
-        lock (Sync)
+        using (Enter())
         {
             if (!_groups.Remove(id)) return false;
             RebuildRules();
@@ -806,12 +807,12 @@ internal sealed class Monitor : BackgroundService
 
     public void Pause()
     {
-        lock (Sync) Engine.Pause();
+        using (Enter()) Engine.Pause();
     }
 
     public void Resume()
     {
-        lock (Sync) Engine.Resume();
+        using (Enter()) Engine.Resume();
         Wake();
     }
 }
