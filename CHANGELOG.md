@@ -3,6 +3,29 @@
 Release notes for every Corewright version, newest first. The release workflow publishes the section of a version
 as its GitHub release notes.
 
+## 0.1.0-beta.22
+
+### Improved
+
+- **New icon.** The Corewright mark now sits on an indigo plate with a white ring, so it stands out on light and dark
+  taskbars, and every small size is drawn separately and stays sharp.
+- **Half the work while you just use your PC.** Every window switch put the service into the mode it uses for an open
+  dashboard. It no longer does: with a switch every 8 seconds the service uses half the CPU time and a third less
+  memory.
+- **Less memory with the dashboard open.** The service stays below 40 MB on every page; Processes and Autopilot used to
+  reach 72 MB. It also releases what it no longer needs about a minute after it starts.
+- **Steadier on a busy PC.** Two Windows calls Corewright makes all the time had to wait for every processor in turn,
+  up to a second each at full load, before it could apply or release a setting. They no longer wait.
+
+### Fixed
+
+- **Low disk and memory priority no longer sticks to other programs.** Windows hands these settings from a program to
+  everything it starts. Corewright put back CPU priority and cores for such programs, but not these two, so a program
+  started by a compiler could stay at low disk priority until it was closed, even with Autopilot off.
+- **Maximized windows are no longer mistaken for games** when the taskbar hides itself, or on a second monitor without a
+  taskbar.
+- **Autopilot no longer learns that a program is always in front** only because the program that started it has exited.
+
 ## 0.1.0-beta.21
 
 ### Improved
