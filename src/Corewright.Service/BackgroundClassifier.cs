@@ -134,6 +134,7 @@ internal sealed class BackgroundClassifier
             else if (_stats.Count < MaxPrograms && !p.IsProtected && p.Key.Pid is not (0 or 4)) _stats[key] = new ProgramStats { Display = display, Critical = critical };
             if (p.IdentityAttempts == 1) _new.Add(p);
         }
+        TickProfile.Mark("identify new");
         if (refreshRoots)
             foreach (var p in processes) { p.AppRootUncertain = false; p.AppRoot = RootOf(p); }
         // Each new process counts as a start for its parent's program (after the loop: the parent may be new too).
@@ -166,7 +167,9 @@ internal sealed class BackgroundClassifier
         _foreground.ForegroundProgram = fg?.Program;
         _foreground.ForegroundFrameHost = fg?.Name.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) ?? false;
 
+        TickProfile.Mark("launchers");
         ApplyVerdicts();
+        TickProfile.Mark("verdicts");
         double dt = _lastTickMs == 0 ? 0 : Math.Min(10, (nowMs - _lastTickMs) / 1000.0);
         _lastTickMs = nowMs;
         // Without foreground reports (the service learns them from the tray) every program would look "never in
@@ -211,11 +214,13 @@ internal sealed class BackgroundClassifier
             s.LastSeen = unix;
         }
 
+        TickProfile.Mark("statistics");
         if (nowMs - _lastSaveMs > 5 * 60_000)
         {
             _lastSaveMs = nowMs;
             Save();
         }
+        TickProfile.Mark("statistics save");
 
         if (nowMs - _lastClassifyMs < 60_000 && _lastClassifyMs != 0) return false;
         _lastClassifyMs = nowMs;

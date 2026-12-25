@@ -57,7 +57,7 @@ internal sealed class DeviceProbeWorker : IDisposable
                     active = ClientActive();
                     if (!active) { _gpu?.Dispose(); _gpu = null; }
                     cleaned = _devices.SampleProbes(_gpu, active, Environment.TickCount64, _clientActive);
-                    lock (_sync)
+                    using (new SyncScope(_sync))
                     {
                         // A slow pass must not publish a fresh-looking sample after client demand ended.
                         if (!_stopping && (ClientActive() || !active))

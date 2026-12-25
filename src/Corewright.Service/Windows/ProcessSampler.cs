@@ -76,6 +76,7 @@ internal sealed unsafe class ProcessSampler : IDisposable
             _capacity = Math.Max(needed + (64u << 10), _capacity * 2);
             _buffer = (byte*)NativeMemory.Alloc(_capacity);
         }
+        TickProfile.Mark("process query");
         if (status < 0)
         {
             // No sample: nothing to add up. The next good sample's deltas span this gap consistently.
@@ -181,6 +182,7 @@ internal sealed unsafe class ProcessSampler : IDisposable
             p += next;
         }
 
+        TickProfile.Mark("process parse");
         // Resolve parents of new processes: the parent must exist and be older than the child (PID reuse).
         foreach (var info in _new)
         {
