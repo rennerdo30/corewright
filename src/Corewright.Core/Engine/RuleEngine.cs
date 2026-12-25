@@ -721,16 +721,18 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
     {
         bool relevant = false;
         for (int k = 0; k < Inheritable.Length && !relevant; k++)
-            relevant = st.History[k].From != 0 || FindInheritance(st.Parent, k, st.Key.CreateTime, out _, out _);
+            relevant = st.History[k].From != 0 || FindInheritance(st.Parent, k, st.Key.CreateTime, out _, out _, out _);
         if (!relevant) return;
         _tombsUntil = _nowMs() + 30_000;
         _tombs[_nextTomb++ % _tombs.Length] = new(st.Key, st.Parent, st.Name, st.History, _nowMs() + 30_000);
     }
 
     /// <param name="k">Index into <see cref="Inheritable"/>.</param>
-    private bool FindInheritance(ProcessKey? parent, int k, long created, out Inheritance source, out string name)
+    /// <param name="at">When the value was handed down: the creation time of the ancestor's own child, not of the process
+    /// asked about. A value that child set on itself later is not the ancestor's.</param>
+    private bool FindInheritance(ProcessKey? parent, int k, long created, out Inheritance source, out string name, out long at)
     {
-        source = default; name = "";
+        source = default; name = ""; at = created;
         for (int depth = 0; depth < 32 && parent is { } key; depth++)
         {
             if (_states.TryGetValue(key, out var st))
@@ -743,7 +745,8 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
                     { source = t.History[k]; name = t.Name; parent = t.Parent; found = true; break; }
                 if (!found) return false;
             }
-            if (source.From != 0 && created > source.From && (source.Until == 0 || created <= source.Until)) return true;
+            if (source.From != 0 && at > source.From && (source.Until == 0 || at <= source.Until)) return true;
+            at = key.CreateTime;
         }
         return false;
     }
@@ -753,12 +756,15 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
         for (int k = 0; k < Inheritable.Length; k++)
         {
             if (st.InheritAttempts[k] >= MaxInheritAttempts) continue;
-            if (!FindInheritance(p.Parent, k, p.Key.CreateTime, out var source, out var name))
+            if (!FindInheritance(p.Parent, k, p.Key.CreateTime, out var source, out var name, out long at))
             { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
             st.InheritAttempts[k]++;
-            long inherited = p.Key.CreateTime < source.Changed ? source.Previous : source.Value;
+            long inherited = at < source.Changed ? source.Previous : source.Value;
             var slot = Inheritable[k];
-            if (slot == Slot.CpuPriority && !Slots.IsInheritedPriority(inherited)) { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
+            // Only what a rule took away is given back. A rule that left the value as it was changed nothing, and a parent that
+            // was raised may hand that on, as with CPU priority (Windows itself passes on only the lowered classes).
+            bool nothingLost = slot == Slot.Affinity ? inherited == source.Original : inherited >= source.Original;
+            if (nothingLost || (slot == Slot.CpuPriority && !Slots.IsInheritedPriority(inherited))) { st.InheritAttempts[k] = MaxInheritAttempts; continue; }
             if (!actuator.TryRead(p.Key, slot, out long current, out var readError))
             {
                 if (st.InheritAttempts[k] == MaxInheritAttempts)
@@ -786,6 +792,7 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
             }
             st.History[k] = st.History[k] with { Until = DateTime.UtcNow.ToFileTimeUtc() };
             st.InheritAttempts[k] = MaxInheritAttempts;
+            st.InheritedMask &= ~(1 << k); // from here on a value it has is its own
             st.PutBack |= 1 << k;
             st.PutBackFrom = name;
         }
@@ -793,12 +800,13 @@ public sealed class RuleEngine(IActuator actuator, IEngineEventSink sink, Func<l
 
     /// <summary>
     /// One Activity line per setting put back, but not when a rule of the process took the setting again in the same tick:
-    /// every compiler a build driver starts would otherwise add a "put back" line next to its "applied" line.
+    /// every compiler a build driver starts would otherwise add a "put back" line next to its "applied" line. The core guards
+    /// write no "applied" line, so there the put-back is still reported.
     /// </summary>
     private void ReportPutBack(ProcState st)
     {
         for (int k = 0; k < Inheritable.Length; k++)
-            if ((st.PutBack & (1 << k)) != 0 && !st.IsApplied[(int)Inheritable[k]])
+            if ((st.PutBack & (1 << k)) != 0 && !(st.IsApplied[(int)Inheritable[k]] && st.AppliedRule[(int)Inheritable[k]] is { Quiet: false }))
                 sink.Emit(new(EngineEventKind.Reverted, st.Key.Pid, st.Name, null, Slots.Name(Inheritable[k]),
                     Slots.FormatValue(Inheritable[k], st.InheritedOriginal[k]), $"inherited from {st.PutBackFrom}; put back"));
         st.PutBack = 0;

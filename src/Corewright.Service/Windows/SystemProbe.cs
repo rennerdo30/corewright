@@ -123,7 +123,8 @@ internal static unsafe class SystemProbe
         var name = new ReadOnlySpan<char>(cls, n);
         if (name.SequenceEqual("Progman") || name.SequenceEqual("WorkerW") || name.SequenceEqual("Shell_TrayWnd")) return false;
         // A maximized window with a caption is a normal window, even where it covers the whole monitor: with a taskbar that
-        // hides itself, or on a second monitor without one. Full-screen and borderless games have no caption.
+        // hides itself, or on a second monitor without one. Borderless games normally have no caption; one that keeps it and
+        // maximizes itself (possible with SDL 3) needs a game library folder or the "Always games" list.
         if (Native.IsZoomed(window) && (Native.GetWindowLongW(window, Native.GWL_STYLE) & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
         if (!Native.GetWindowRect(window, out var r)) return false;
         nint monitor = Native.MonitorFromWindow(window, 2 /* MONITOR_DEFAULTTONEAREST */);

@@ -362,6 +362,12 @@ internal sealed class BackgroundClassifier
     {
         var excluded = Excluded(settings, game);
         long unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        // A running process with a lost parent is never placed (EvalContext.IsForegroundApp): do not claim it is.
+        var placeable = new HashSet<string>(StringComparer.Ordinal);
+        var uncertain = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in _byPid.Values)
+            if (p.Program is { } program) (p.AppRootUncertain ? uncertain : placeable).Add(program);
+        uncertain.ExceptWith(placeable);
         return [.. _stats
             .Where(kv => kv.Value.ObservedSeconds > 60)
             .OrderByDescending(kv => kv.Value.CoreSeconds)
@@ -370,6 +376,7 @@ internal sealed class BackgroundClassifier
             {
                 var s = kv.Value;
                 var (kind, label) = Decide(kv.Key, s, settings, excluded, unix);
+                if (kind is "single" or "multi" && uncertain.Contains(kv.Key)) (kind, label) = ("uncertain", "Left alone: the program that started it is gone");
                 return new BackgroundRowDto(s.Display, kv.Key, Math.Round(s.ObservedSeconds / 60, 1),
                     Math.Round(100 * s.ForegroundSeconds / Math.Max(1, s.ObservedSeconds), 2),
                     Math.Round(s.CoreSeconds / Math.Max(1, s.ObservedSeconds), 2), Math.Round(s.PeakCores, 2), Math.Round(P95(s), 2), s.Service,
