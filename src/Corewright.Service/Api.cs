@@ -535,7 +535,10 @@ internal static class Api
             }
             m.TouchClient();
         }
-        await next();
+        // Handlers do their work under Monitor.Sync before their first await; see RaisedPriority.
+        Task handler;
+        using (new RaisedPriority()) handler = next();
+        await handler;
         if (isApi) LogCall(m, ctx, port, start);
     };
 

@@ -130,6 +130,14 @@ internal static unsafe partial class Native
     [LibraryImport("kernel32.dll")]
     public static partial nint GetCurrentProcess();
 
+    [LibraryImport("kernel32.dll")]
+    public static partial nint GetCurrentThread();
+
+    /// <summary>CPU cycles this thread used, without time spent waiting (TickProfile).</summary>
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryThreadCycleTime(nint thread, out ulong cycles);
+
     public const ushort ALL_PROCESSOR_GROUPS = 0xFFFF;
 
     /// <summary>System-wide count; Environment.ProcessorCount follows the inherited affinity instead.</summary>

@@ -178,7 +178,18 @@ internal sealed unsafe class DeviceMonitor : IDisposable
         return found;
     }
     public bool NetworkInventoryDue { get; private set; } = true;
+    /// <summary>Changes with every device arrival or removal Windows reports.</summary>
+    public int InventoryGeneration => Volatile.Read(ref _inventoryGeneration);
     private readonly HashSet<ulong> _seenNetwork = [];
+    private bool _networkFresh;
+    /// <summary>A newly read interface table follows (ObserveNetwork per row, then EndNetworkInventory).</summary>
+    public void BeginNetwork(bool active)
+    {
+        _networkFresh = true;
+        if (!active) return;
+        foreach (var s in _network.Values)
+        { s.Info.Values.Read = s.Info.Values.Write = null; s.Info.Values.SampledAt = null; s.Info.Connected = false; }
+    }
     public void ObserveNetwork(byte* r, bool active, double elapsed)
     {
         ulong luid = *(ulong*)r;
@@ -219,14 +230,13 @@ internal sealed unsafe class DeviceMonitor : IDisposable
             foreach (var s in _diskCache.Concat(_gpuCache).Concat(_network.Values)) s.Clear(); // only on activation
         }
         _sampling = active;
-        if (active)
-            foreach (var s in _network.Values)
-            { s.Info.Values.Read = s.Info.Values.Write = null; s.Info.Values.SampledAt = null; s.Info.Connected = false; }
+        _networkFresh = false;
     }
     public void Sample(long now)
     {
         _worker?.Request(_sampling);
-        if (!_sampling) return;
+        // No new table this tick (first tick, or a busy PC delays it): keep the last values, add no made-up history point.
+        if (!_sampling || !_networkFresh) return;
         long time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         foreach (var s in _network.Values) { if (s.Info.Values.SampledAt is null) s.Baseline = false; s.Record(time); }
     }

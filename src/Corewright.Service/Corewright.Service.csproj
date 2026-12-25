@@ -13,6 +13,16 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
+  <!-- Development only: dotnet publish -p:TickProfile=true logs what each part of the engine tick costs (TickProfile.cs). -->
+  <PropertyGroup Condition="'$(TickProfile)' == 'true'">
+    <DefineConstants>$(DefineConstants);TICK_PROFILE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Without a limit the GC lets short-lived objects grow with the CPU's L3 cache (tens of MB on X3D parts) before it
+         collects. API responses are such objects: an open dashboard took 58 to 72 MB, with 2 MB it stays under 40 MB at
+         the same CPU use (PM-59). -->
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="2097152" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.16" />
   </ItemGroup>

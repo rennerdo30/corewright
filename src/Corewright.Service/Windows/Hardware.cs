@@ -220,42 +220,78 @@ internal sealed unsafe class CoreUsageSampler
     }
 }
 
-/// <summary>Network send and receive rates summed over physical, connected interfaces (GetIfTable2).</summary>
+/// <summary>
+/// Network send and receive rates summed over physical, connected interfaces (PM-59).
+/// <list type="bullet">
+/// <item>While a client is active the whole table is read (GetIfTable2), because the Devices page shows every interface.
+/// On a busy PC that call waits for seconds whatever the thread's priority, so it runs on a pool thread, one at a time,
+/// and a later tick takes the result, normally the next one. It starts after the tick's own work: next to the process
+/// list query it made that query 20 % more expensive.</item>
+/// <item>Without a client only the few physical interfaces are read, one by one, in the tick: that never waits, and the
+/// table's dozens of filter and virtual interfaces were the most expensive part of an idle tick after the process
+/// list.</item>
+/// </list>
+/// Called under Monitor.Sync, except <see cref="ReadTable"/>.
+/// </summary>
 internal sealed unsafe partial class NetworkSampler
 {
     private const int RowSize = 1352; // MIB_IF_ROW2
+    private const int MaxPhysical = 32;
+    /// <summary>Device notifications announce new adapters; the whole table is still read this often in case one was missed.</summary>
+    private const long FullReadMs = 60_000;
     private long _lastIn, _lastOut, _lastTs;
+    private readonly ulong[] _physical = new ulong[MaxPhysical];
+    private int _physicalCount = -1, _generation;
+    private long _fullReadAt;
+    /// <summary>A finished table the tick has not taken yet, and when it was read (written before the table).</summary>
+    private nint _table;
+    private long _tableTs;
+    private int _reading;
 
     public double ReceiveBytesPerSec { get; private set; }
     public double SendBytesPerSec { get; private set; }
 
-    public void Sample(DeviceMonitor? devices = null, bool active = false)
+    /// <summary>At the end of a tick, after <see cref="Sample"/>: starts reading the whole table when the next tick needs it.</summary>
+    public void Request(DeviceMonitor devices, bool active)
     {
-        if (GetIfTable2(out nint table) != 0) return;
-        long stamp = System.Diagnostics.Stopwatch.GetTimestamp();
-        double elapsed = _lastTs == 0 ? 0 : (double)(stamp - _lastTs) / System.Diagnostics.Stopwatch.Frequency;
-        long inOctets = 0, outOctets = 0;
-        try
+        int generation = devices.InventoryGeneration;
+        if (!active && !devices.NetworkInventoryDue && _physicalCount >= 0 && generation == _generation &&
+            Environment.TickCount64 - _fullReadAt < FullReadMs) return;
+        // One read at a time, and none while a result waits: _tableTs always belongs to _table.
+        if (Volatile.Read(ref _reading) != 0 || Volatile.Read(ref _table) != 0) return;
+        _reading = 1;
+        _generation = generation; // before the read, so a change during it is read again
+        ThreadPool.UnsafeQueueUserWorkItem(static s => s.ReadTable(), this, preferLocal: false);
+    }
+
+    /// <summary>Pool thread; at most one runs.</summary>
+    private void ReadTable()
+    {
+        if (GetIfTable2(out nint table) == 0)
         {
-            uint n = *(uint*)table;
-            byte* rows = (byte*)table + 8;
-            for (uint i = 0; i < n; i++)
-            {
-                byte* r = rows + i * RowSize;
-                devices?.ObserveNetwork(r, active, elapsed);
-                // MIB_IF_ROW2: InterfaceAndOperStatusFlags@1152 (bit0 HardwareInterface), OperStatus@1156 (1 = up),
-                // InOctets@1208, OutOctets@1280 (row size 1352).
-                if ((r[1152] & 1) == 0 || *(int*)(r + 1156) != 1) continue;
-                inOctets += *(long*)(r + 1208);
-                outOctets += *(long*)(r + 1280);
-            }
+            _tableTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            Volatile.Write(ref _table, table);
         }
-        finally
+        Volatile.Write(ref _reading, 0);
+    }
+
+    public void Sample(DeviceMonitor devices, bool active)
+    {
+        long inOctets = 0, outOctets = 0, now;
+        nint table = Interlocked.Exchange(ref _table, 0);
+        if (table != 0)
         {
-            FreeMibTable(table);
+            now = _tableTs;
+            Apply(table, now, devices, active, ref inOctets, ref outOctets);
+            _fullReadAt = Environment.TickCount64;
         }
-        devices?.EndNetworkInventory();
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        else
+        {
+            // Active: the table is not there yet, keep the last rates. Idle: the physical interfaces are enough.
+            if (active || _physicalCount < 0) return;
+            if (!ReadPhysical(ref inOctets, ref outOctets)) { _physicalCount = -1; return; } // one is gone: read the table next tick
+            now = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
         if (_lastTs != 0)
         {
             double dt = (double)(now - _lastTs) / System.Diagnostics.Stopwatch.Frequency;
@@ -270,8 +306,62 @@ internal sealed unsafe partial class NetworkSampler
         _lastTs = now;
     }
 
+    /// <summary>Adds up the known physical interfaces; false when one is gone.</summary>
+    private bool ReadPhysical(ref long inOctets, ref long outOctets)
+    {
+        byte* r = stackalloc byte[RowSize];
+        for (int i = 0; i < _physicalCount; i++)
+        {
+            new Span<byte>(r, RowSize).Clear();
+            *(ulong*)r = _physical[i]; // InterfaceLuid@0 selects the interface
+            if (GetIfEntry2(r) != 0) return false;
+            Add(r, ref inOctets, ref outOctets);
+        }
+        return true;
+    }
+
+    private static bool IsPhysical(byte* r) => (r[1152] & 1) != 0; // InterfaceAndOperStatusFlags@1152, bit 0 HardwareInterface
+
+    /// <summary>OperStatus@1156 (1 = up), InOctets@1208, OutOctets@1280.</summary>
+    private static void Add(byte* r, ref long inOctets, ref long outOctets)
+    {
+        if (!IsPhysical(r) || *(int*)(r + 1156) != 1) return;
+        inOctets += *(long*)(r + 1208);
+        outOctets += *(long*)(r + 1280);
+    }
+
+    private void Apply(nint table, long stamp, DeviceMonitor devices, bool active, ref long inOctets, ref long outOctets)
+    {
+        devices.BeginNetwork(active);
+        double elapsed = _lastTs == 0 ? 0 : (double)(stamp - _lastTs) / System.Diagnostics.Stopwatch.Frequency;
+        int physical = 0;
+        try
+        {
+            uint n = *(uint*)table;
+            byte* rows = (byte*)table + 8;
+            for (uint i = 0; i < n; i++)
+            {
+                byte* r = rows + i * RowSize;
+                devices.ObserveNetwork(r, active, elapsed);
+                Add(r, ref inOctets, ref outOctets);
+                if (!IsPhysical(r)) continue;
+                if (physical < MaxPhysical) _physical[physical] = *(ulong*)r;
+                physical++;
+            }
+        }
+        finally
+        {
+            FreeMibTable(table);
+        }
+        _physicalCount = physical <= MaxPhysical ? physical : -1; // more than fit: keep reading the table
+        devices.EndNetworkInventory();
+    }
+
     [LibraryImport("iphlpapi.dll")]
     private static partial int GetIfTable2(out nint table);
+
+    [LibraryImport("iphlpapi.dll")]
+    private static partial int GetIfEntry2(byte* row);
 
     [LibraryImport("iphlpapi.dll")]
     private static partial void FreeMibTable(nint table);

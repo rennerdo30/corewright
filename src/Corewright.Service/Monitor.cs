@@ -31,7 +31,8 @@ internal sealed class Monitor : BackgroundService
     private readonly EvalContext _ctx = new();
     private readonly Dictionary<string, string> _facts = new(StringComparer.OrdinalIgnoreCase);
     private long _lastClientMs;
-    private bool _needsIdleTrim;
+    /// <summary>Starts set: loading rules, statistics and history leaves garbage a quiet service would keep for hours.</summary>
+    private bool _needsIdleTrim = true;
     private long _idleSinceMs;
     private int _reportedForegroundPid;
     private long _reportedForegroundMs;
@@ -419,12 +420,16 @@ internal sealed class Monitor : BackgroundService
 
     private void Tick(double lateness = double.NaN)
     {
+        using var raised = new RaisedPriority();
         lock (Sync)
         {
+            TickProfile.Begin();
             _sampler.Sample();
+            TickProfile.Mark("parents, system");
             _ctx.NowMs = Environment.TickCount64;
             _cores.Sample();
             UpdateResponsiveness(lateness);
+            TickProfile.Mark("cores");
             _actuator.Network.RetryPending(_ctx.NowMs);
             bool ruleDemand = !Engine.Paused && Engine.Rules.NeedsNetwork;
             bool needNetwork = ruleDemand || (IsClientActive && _ctx.NowMs - Interlocked.Read(ref _networkLastUse) < 5000);
@@ -491,6 +496,7 @@ internal sealed class Monitor : BackgroundService
                 _facts["game.pid"] = _ctx.GamePid.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
 
+            TickProfile.Mark("foreground, game");
             // PM-12: long-term observation; a changed classification rebuilds the rule set (at most once a minute).
             _background ??= new BackgroundClassifier(DataDirectory);
             // As a service the foreground comes from the tray: known once it reported, unknown after it said goodbye (pid 0).
@@ -501,12 +507,14 @@ internal sealed class Monitor : BackgroundService
             _background.Observe(_sampler.Processes, _ctx.ForegroundPid, foregroundKnown, Topology.LogicalCount, _ctx.NowMs,
                 ap.Background, ap.GameMode, Topology, ap.Launchers);
 
+            TickProfile.Mark("classifier");
             // PM-45: usage history from the same sample (exact CPU time deltas; no extra system calls).
             _usage ??= new UsageHistory(DataDirectory, _background.DisplayOf);
             _usage.SetCap(Settings.Usage.MaxStorageMb);
             if (Settings.Usage.Enabled)
                 _usage.Observe(_sampler.Processes, _sampler.IntervalSeconds, _sampler.CpuAvailableDelta, _sampler.CpuBusyDelta, Topology.LogicalCount, _ctx.NowMs);
 
+            TickProfile.Mark("usage");
             _ctx.ForegroundRoot = _background.ForegroundRoot;
             _ctx.ForegroundProgram = _sampler.TryGet(_ctx.ForegroundPid, out var foregroundApp) ? foregroundApp.Program : null;
             _ctx.ForegroundFrameHost = foregroundApp?.Name.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) ?? false;
@@ -527,12 +535,16 @@ internal sealed class Monitor : BackgroundService
             else _facts.Remove("autopilot.frozen");
             _ctx.ForegroundBusy = _ctx.ForegroundKnown && _sampler.TryGet(_ctx.ForegroundPid, out var front) && front.CpuPercent * Topology.LogicalCount / 100 >= 0.5;
             _ctx.SystemUnderPressure = _sampler.SystemCpuPercent >= 60 || (_ctx.ForegroundKnown && _ctx.ForegroundBusy);
+            TickProfile.Mark("groups");
             Engine.Evaluate(_sampler.Processes, _ctx);
+            TickProfile.Mark("engine");
 
             // Cheap system counters always; the costly ones (GPU counters, per-thread load) only while someone watches.
             bool clientActive = IsClientActive;
             Devices.BeginSample(clientActive);
             _network.Sample(Devices, clientActive);
+            _network.Request(Devices, clientActive);
+            TickProfile.Mark("network interfaces");
             bool runIdleTrim = false;
             if (clientActive)
             {
@@ -565,10 +577,12 @@ internal sealed class Monitor : BackgroundService
             _hResp[_hNext] = _responsiveness.Score;
             _hNext = (_hNext + 1) % HistoryCapacity;
             if (_hCount < HistoryCapacity) _hCount++;
+            TickProfile.Mark("history, cleanup");
+            TickProfile.End(_log, _sampler.Processes.Count);
 
             if (runIdleTrim)
             {
-                // One-shot trim after a client session ends and 60s device handles have closed: returns
+                // One-shot trim after the start or after a client session ends and 60s device handles have closed: returns
                 // Kestrel/JSON/PDH transient pages to Windows so idle private working set stays within budget.
                 _ = Task.Run(static () =>
                 {
