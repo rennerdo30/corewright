@@ -2,8 +2,8 @@
 Builds the installer artwork from the logo (owner, 2026-11-02: "installer does not use our logo for the exe" and
 "also default, no logo or banner used"). Run: python scripts/build-installer-art.py (needs Pillow).
 
-- installer/art/setup.ico: classic bitmap frames for 16-48 px (Explorer and the NSIS stub handle them everywhere)
-  plus a PNG frame for 256 px.
+- installer/art/setup.ico: the frames of assets/corewright.ico as classic bitmaps for 16-64 px (Explorer and the NSIS
+  stub handle them everywhere) plus a PNG frame for 256 px. Run scripts/build-icon.ps1 first after a logo change.
 - installer/art/welcome.bmp: the welcome/finish side image, 2x the MUI size (164x314) so it stays sharp on HiDPI.
 - installer/art/header.bmp: the header image on the inner pages, 2x the MUI size (150x57).
 """
@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / 'installer' / 'art'
 OUT.mkdir(parents=True, exist_ok=True)
 LOGO = Image.open(ROOT / 'assets' / 'corewright-256.png').convert('RGBA')
-SMALL = Image.open(ROOT / 'assets' / 'corewright-16.png').convert('RGBA')
+APP_ICON = Image.open(ROOT / 'assets' / 'corewright.ico').ico
 FONT = 'C:/Windows/Fonts/bahnschrift.ttf'
 
 # Website palette (dark): ink background, accent, core colours.
@@ -54,8 +54,7 @@ def bmp_frame(img: Image.Image) -> bytes:
 def icon():
     frames = []
     for size in (16, 20, 24, 32, 40, 48, 64):
-        src = SMALL if size <= 24 else LOGO
-        frames.append((size, bmp_frame(src.resize((size, size), Image.LANCZOS))))
+        frames.append((size, bmp_frame(APP_ICON.getimage((size, size)).convert('RGBA'))))
     png = io.BytesIO()
     LOGO.save(png, format='PNG')
     frames.append((256, png.getvalue()))
@@ -99,8 +98,8 @@ def welcome():
         d.rectangle((i, 244, i + 6, 249), fill=(150, 140, 60))
         d.rectangle((i, h - 33, i + 6, h - 28), fill=(150, 140, 60))
     core_grid(d, 36, 270, 4, 4, 56, 12, seed=7, hot={(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)})
-    logo = LOGO.resize((112, 112), Image.LANCZOS)
-    img.paste(logo, ((w - 112) // 2, 44), logo)
+    logo = LOGO.resize((104, 104), Image.LANCZOS)
+    img.paste(logo, ((w - 104) // 2, 34), logo)
     title = ImageFont.truetype(FONT, 40)
     sub = ImageFont.truetype(FONT, 19)
     d.text((w // 2, 176), 'Corewright', font=title, fill=INK, anchor='mm')

@@ -170,7 +170,7 @@ Design rules:
 - **Native Windows 11 Fluent look (owner, 2026-11-02):**
   - Dashboard: system light/dark (`prefers-color-scheme`), injected `AccentPalette` (dark: Light 2, light: Dark 1), Windows 11 base colors + matching title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`), Segoe UI Variable, Segoe Fluent Icons, WinUI-style controls (NavigationView, ToggleSwitch, MenuFlyout, ContentDialog). Logo is the only brand color.
   - Tray: Common Controls v6 manifest, PerMonitorV2, dark-mode-following menus (`SetPreferredAppMode`), real icon at system small-icon size.
-  - Icons: `assets/corewright.ico` (16–256 px; 16–24 px from `corewright-mark-small.svg`), rebuilt via `scripts/build-icon.ps1`. Logo master: `design/corewright-logo.svg` ("C-frame", owner pick 2026-11-02).
+  - Icons: `assets/corewright.ico` (16–256 px; 16, 20, 24, 32 and 48 px are drawn on the pixel grid in `corewright-mark-<size>.svg`), rebuilt with its copies via `scripts/build-icon.ps1`, then `scripts/build-installer-art.py`. Logo master: `assets/corewright-mark.svg` ("C-frame", owner pick 2026-11-02; redrawn on an indigo plate 2026-12-25, because the bare ring vanished on light taskbars).
 - **Process Lasso import (owner, 2026-11-02):** Rules -> Import previews/imports `prolasso.ini` (`C:\ProgramData\ProcessLasso\config` or chosen file) in one click (`lasso-...`, priority 30 exact / 25 wildcard; re-import replaces prior import and keeps user rules; supports `MatchOnCommandLine` via on-demand `commandLine` field never stored; unsupported Lasso features listed as notes, never dropped silently).
 
 ---

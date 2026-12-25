@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Notification area at 150 % scale: ring and peak only. -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2=".4" y2="1"><stop offset="0" stop-color="#6875FF"/><stop offset="1" stop-color="#2F35B4"/></linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5.4" fill="url(#plate)"/>
+  <path d="M18.07 17.02 A7.5 7.5 0 1 1 18.07 6.98" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <rect x="11" y="8" width="3" height="8" rx="1.3" fill="#5CFFCB"/>
+</svg>
