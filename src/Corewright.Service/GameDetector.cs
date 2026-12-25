@@ -21,6 +21,7 @@ internal sealed unsafe partial class GameDetector
         @"\blizzard entertainment\", @"\rockstar games\", @"\amazon games\library\", @"\itch\apps\",
     ];
 
+    private const string AccessDenied = "module access denied";
     private static readonly string[] GraphicsModules = ["d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "vulkan-1.dll", "opengl32.dll"];
 
     /// <summary>
@@ -140,32 +141,31 @@ internal sealed unsafe partial class GameDetector
         if (_never.Contains(p.Name)) return null;
         if (_always.Contains(p.Name)) return "on your games list";
 
-        string path = p.Path?.ToLowerInvariant() ?? "";
-        string? graphics = UsesGraphicsApi(p.Key.Pid);
+        string? library = null;
         foreach (var marker in LibraryMarkers)
-            if (path.Contains(marker, StringComparison.Ordinal) && graphics is not null && graphics != "module access denied")
-                return $"installed in a game library ({marker.Trim('\\')}) with {graphics}";
-
-        if (fullscreen && graphics is { } api)
-        {
-            weak = true;
-            return $"full screen with {api}";
-        }
-        return null;
+            if (p.Path?.Contains(marker, StringComparison.OrdinalIgnoreCase) ?? false) { library = marker.Trim('\\'); break; }
+        // Reading the loaded modules opens the process and takes milliseconds under the engine lock: only for a candidate,
+        // not for every window the user switches to.
+        if (library is null && !fullscreen) return null;
+        if (UsesGraphicsApi(p.Key.Pid) is not { } api) return null;
+        if (library is not null && api != AccessDenied) return $"installed in a game library ({library}) with {api}";
+        if (!fullscreen) return null;
+        weak = true;
+        return $"full screen with {api}";
     }
 
     /// <summary>Checks the loaded modules once, on a foreground change only.</summary>
     private static string? UsesGraphicsApi(int pid)
     {
         nint h = Native.OpenProcess(Native.PROCESS_QUERY_INFORMATION | 0x0010 /* PROCESS_VM_READ */, false, pid);
-        if (h == 0) return Marshal.GetLastPInvokeError() == 5 ? "module access denied" : null;
+        if (h == 0) return Marshal.GetLastPInvokeError() == 5 ? AccessDenied : null;
         try
         {
             var modules = new nint[1024];
             uint needed;
             fixed (nint* m = modules)
                 if (!K32EnumProcessModulesEx(h, m, (uint)(modules.Length * sizeof(nint)), out needed, 0x03))
-                    return Marshal.GetLastPInvokeError() == 5 ? "module access denied" : null;
+                    return Marshal.GetLastPInvokeError() == 5 ? AccessDenied : null;
             int count = Math.Min(modules.Length, (int)(needed / (uint)sizeof(nint)));
             char* name = stackalloc char[260];
             for (int i = 0; i < count; i++)
